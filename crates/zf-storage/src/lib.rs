@@ -524,7 +524,7 @@ impl Storage {
         let affected = transaction
             .execute(
                 "UPDATE runs
-                 SET status = 'failed', error = ?2, finished_at = ?2
+                 SET status = 'failed', error = ?1, finished_at = ?2
                  WHERE status IN ('queued', 'running', 'waiting_approval')",
                 params![reason, now],
             )
@@ -947,7 +947,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(storage.fail_incomplete_runs("restart").unwrap(), 1);
-        assert_eq!(storage.get_run(&run.id).unwrap().status, RunStatus::Failed);
+        let failed = storage.get_run(&run.id).unwrap();
+        assert_eq!(failed.status, RunStatus::Failed);
+        assert_eq!(failed.error.as_deref(), Some("restart"));
+        assert!(failed.finished_at.is_some());
         assert_eq!(
             storage.get_approval(&approval.id).unwrap().status,
             ApprovalStatus::Denied
