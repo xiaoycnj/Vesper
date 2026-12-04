@@ -972,19 +972,12 @@ impl Kernel {
         let value = match first {
             Ok(value) => return Ok((value, false)),
             Err(Error::ApprovalRequired(_)) => {
+                let preview =
+                    zf_tools::approval_preview(&self.tool_context, &call.name, &call.arguments)?;
+                let preview_required = preview.is_some();
                 run.status = RunStatus::WaitingApproval;
                 self.storage.save_run(run)?;
                 let mut approval_arguments = call.arguments.clone();
-                let preview =
-                    zf_tools::approval_preview(&self.tool_context, &call.name, &call.arguments);
-                let requires_file_preview =
-                    matches!(call.name.as_str(), "fs.write" | "fs.patch.apply");
-                if requires_file_preview && preview.is_none() {
-                    return Err(Error::Tool(
-                        "could not prepare a safe file change preview".into(),
-                    ));
-                }
-                let preview_required = requires_file_preview;
                 if let Some(object) = approval_arguments.as_object_mut() {
                     object.remove("content");
                     object.remove("patch");

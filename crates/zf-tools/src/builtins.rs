@@ -139,31 +139,14 @@ impl Tool for WriteFileTool {
 
     async fn execute(&self, context: &ToolContext, arguments: Value) -> Result<Value> {
         let path = required_string(&arguments, "path")?;
-        let content = required_string(&arguments, "content")?;
-        if content.len() > 1024 * 1024 {
-            return Err(Error::Tool("content exceeds 1 MiB write limit".into()));
-        }
-        let file = resolve_workspace_path(context, path, true)?;
-        if file
-            .metadata()
-            .is_ok_and(|metadata| metadata.len() > 2 * 1024 * 1024)
-        {
-            return Err(Error::Tool("file exceeds 2 MiB write limit".into()));
-        }
-        let before = match std::fs::read_to_string(&file) {
-            Ok(value) => value,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(Error::Io(error)),
-        };
-        check_expected_state(&arguments, &file, before.as_bytes())?;
-        let (diff, diff_truncated) = unified_diff(path, &before, content, context.max_output_chars);
-        std::fs::write(&file, content.as_bytes()).map_err(Error::Io)?;
+        let change = prepare_write(context, path, &arguments)?;
+        std::fs::write(&change.file, change.after.as_bytes()).map_err(Error::Io)?;
         Ok(json!({
             "path": path,
-            "bytes": content.len(),
+            "bytes": change.after.len(),
             "written": true,
-            "diff": diff,
-            "diff_truncated": diff_truncated,
+            "diff": change.diff,
+            "diff_truncated": change.diff_truncated,
         }))
     }
 }
@@ -203,16 +186,14 @@ impl Tool for ApplyPatchTool {
 
     async fn execute(&self, context: &ToolContext, arguments: Value) -> Result<Value> {
         let path = required_string(&arguments, "path")?;
-        let (file, before, content, diff, diff_truncated) =
-            prepare_patch(context, path, &arguments)?;
-        check_expected_state(&arguments, &file, before.as_bytes())?;
-        std::fs::write(&file, content.as_bytes()).map_err(Error::Io)?;
+        let change = prepare_patch(context, path, &arguments)?;
+        std::fs::write(&change.file, change.after.as_bytes()).map_err(Error::Io)?;
         Ok(json!({
             "path": path,
             "written": true,
-            "bytes": content.len(),
-            "diff": diff,
-            "diff_truncated": diff_truncated,
+            "bytes": change.after.len(),
+            "diff": change.diff,
+            "diff_truncated": change.diff_truncated,
         }))
     }
 }
@@ -231,24 +212,71 @@ fn patch_parameters() -> Value {
 
 pub fn preview_patch(context: &ToolContext, arguments: &Value) -> Result<Value> {
     let relative = required_string(arguments, "path")?;
-    let (file, before, after, diff, diff_truncated) = prepare_patch(context, relative, arguments)?;
+    let change = prepare_patch(context, relative, arguments)?;
     Ok(json!({
         "path": relative,
         "preview": true,
-        "before_bytes": before.len(),
-        "after_bytes": after.len(),
-        "diff": diff,
-        "diff_truncated": diff_truncated,
-        "source_hash": sha256(before.as_bytes()),
-        "source_exists": file.exists(),
+        "before_bytes": change.source.text.len(),
+        "after_bytes": change.after.len(),
+        "diff": change.diff,
+        "diff_truncated": change.diff_truncated,
+        "source_hash": sha256(change.source.text.as_bytes()),
+        "source_exists": change.source.exists,
     }))
 }
 
-fn prepare_patch(
-    context: &ToolContext,
-    relative: &str,
-    arguments: &Value,
-) -> Result<(std::path::PathBuf, String, String, String, bool)> {
+struct Source {
+    text: String,
+    exists: bool,
+}
+
+impl Source {
+    fn read(file: &std::path::Path) -> Result<Self> {
+        match std::fs::read_to_string(file) {
+            Ok(text) => Ok(Self { text, exists: true }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                text: String::new(),
+                exists: false,
+            }),
+            Err(error) => Err(Error::Io(error)),
+        }
+    }
+}
+
+struct FileChange {
+    file: std::path::PathBuf,
+    source: Source,
+    after: String,
+    diff: String,
+    diff_truncated: bool,
+}
+
+fn prepare_write(context: &ToolContext, relative: &str, arguments: &Value) -> Result<FileChange> {
+    let content = required_string(arguments, "content")?;
+    if content.len() > 1024 * 1024 {
+        return Err(Error::Tool("content exceeds 1 MiB write limit".into()));
+    }
+    let file = resolve_workspace_path(context, relative, true)?;
+    if file
+        .metadata()
+        .is_ok_and(|metadata| metadata.len() > 2 * 1024 * 1024)
+    {
+        return Err(Error::Tool("file exceeds 2 MiB write limit".into()));
+    }
+    let source = Source::read(&file)?;
+    check_expected_state(arguments, &source)?;
+    let (diff, diff_truncated) =
+        unified_diff(relative, &source.text, content, context.max_output_chars);
+    Ok(FileChange {
+        file,
+        source,
+        after: content.to_owned(),
+        diff,
+        diff_truncated,
+    })
+}
+
+fn prepare_patch(context: &ToolContext, relative: &str, arguments: &Value) -> Result<FileChange> {
     let patch = required_string(arguments, "patch")?;
     if patch.len() > 1024 * 1024 {
         return Err(Error::Tool("patch exceeds 1 MiB limit".into()));
@@ -272,70 +300,48 @@ fn prepare_patch(
     {
         return Err(Error::Tool("file exceeds 2 MiB patch limit".into()));
     }
-    let before = match std::fs::read_to_string(&file) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(Error::Io(error)),
+    let source = Source::read(&file)?;
+    check_expected_state(arguments, &source)?;
+    let after = apply_patch_text(&source.text, patch)?;
+    let (diff, diff_truncated) =
+        unified_diff(relative, &source.text, &after, context.max_output_chars);
+    Ok(FileChange {
+        file,
+        source,
+        after,
+        diff,
+        diff_truncated,
+    })
+}
+
+pub fn approval_preview(
+    context: &ToolContext,
+    name: &str,
+    arguments: &Value,
+) -> Result<Option<Value>> {
+    let prepare: fn(&ToolContext, &str, &Value) -> Result<FileChange> = match name {
+        "fs.write" => prepare_write,
+        "fs.patch.apply" => prepare_patch,
+        _ => return Ok(None),
     };
-    check_expected_state(arguments, &file, before.as_bytes())?;
-    let after = apply_patch_text(&before, patch)?;
-    let (diff, diff_truncated) = unified_diff(relative, &before, &after, context.max_output_chars);
-    Ok((file, before, after, diff, diff_truncated))
+    let path = required_string(arguments, "path")?;
+    let change = prepare(context, path, arguments)?;
+    Ok(Some(json!({
+        "path": path,
+        "diff": change.diff,
+        "diff_truncated": change.diff_truncated,
+        "source_hash": sha256(change.source.text.as_bytes()),
+        "source_exists": change.source.exists,
+    })))
 }
 
-pub fn approval_preview(context: &ToolContext, name: &str, arguments: &Value) -> Option<Value> {
-    let path = arguments.get("path")?.as_str()?;
-    match name {
-        "fs.write" => {
-            let content = arguments.get("content")?.as_str()?;
-            if content.len() > 1024 * 1024 {
-                return None;
-            }
-            let file = resolve_workspace_path(context, path, true).ok()?;
-            if file
-                .metadata()
-                .ok()
-                .is_some_and(|metadata| metadata.len() > 2 * 1024 * 1024)
-            {
-                return None;
-            }
-            let before = match std::fs::read_to_string(&file) {
-                Ok(content) => content,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(_) => return None,
-            };
-            let (diff, diff_truncated) =
-                unified_diff(path, &before, content, context.max_output_chars);
-            Some(json!({
-                "path":path,
-                "diff":diff,
-                "diff_truncated":diff_truncated,
-                "source_hash":sha256(before.as_bytes()),
-                "source_exists":file.exists()
-            }))
-        }
-        "fs.patch.apply" => {
-            let (_, before, _, diff, diff_truncated) =
-                prepare_patch(context, path, arguments).ok()?;
-            Some(json!({
-                "path": path,
-                "diff": diff,
-                "diff_truncated": diff_truncated,
-                "source_hash": sha256(before.as_bytes()),
-                "source_exists": true,
-            }))
-        }
-        _ => None,
-    }
-}
-
-fn check_expected_state(arguments: &Value, file: &std::path::Path, before: &[u8]) -> Result<()> {
+fn check_expected_state(arguments: &Value, source: &Source) -> Result<()> {
     if let Some(expected) = arguments
         .get("_approval_source_hash")
         .and_then(Value::as_str)
     {
-        if sha256(before) != expected
-            || file.exists()
+        if sha256(source.text.as_bytes()) != expected
+            || source.exists
                 != arguments["_approval_source_exists"]
                     .as_bool()
                     .unwrap_or(false)
@@ -836,7 +842,9 @@ mod tests {
             "path": "note.txt",
             "patch": "*** Begin Patch\n*** Update File: note.txt\n@@\n-before\n+approved\n*** End Patch"
         });
-        let preview = approval_preview(&context, "fs.patch.apply", &arguments).unwrap();
+        let preview = approval_preview(&context, "fs.patch.apply", &arguments)
+            .unwrap()
+            .unwrap();
         std::fs::write(&file, "changed by another process\n").unwrap();
         let mut approved = arguments;
         approved["_approval_source_hash"] = preview["source_hash"].clone();
@@ -848,6 +856,27 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(file).unwrap(),
             "changed by another process\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn approved_patch_can_add_a_new_file() {
+        let root = tempfile::tempdir().unwrap();
+        let context = context(root.path(), true, false, 4000);
+        let arguments = json!({
+            "path": "new.txt",
+            "patch": "*** Begin Patch\n*** Add File: new.txt\n+hello\n*** End Patch"
+        });
+        let preview = approval_preview(&context, "fs.patch.apply", &arguments)
+            .unwrap()
+            .unwrap();
+        let mut approved = arguments;
+        approved["_approval_source_hash"] = preview["source_hash"].clone();
+        approved["_approval_source_exists"] = preview["source_exists"].clone();
+        ApplyPatchTool.execute(&context, approved).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("new.txt")).unwrap(),
+            "hello"
         );
     }
 
