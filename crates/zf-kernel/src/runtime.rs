@@ -279,21 +279,20 @@ impl Kernel {
         let (publish, progress) = watch::channel(TextProgress::default());
         let mut active = self.active.lock().unwrap();
         drop(tokio::spawn(async move {
-            let result = match tokio::time::timeout(
+            let run = tokio::time::timeout(
                 Duration::from_secs(task_kernel.config.runtime.run_timeout_secs),
                 task_kernel.run_loop(
                     task_run_id.clone(),
-                    task_cancel.clone(),
                     provider,
                     profile,
                     publish,
                     RunGuidance { rename, skills },
                 ),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(Error::Timeout),
+            );
+            let result = tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => Err(Error::Cancelled),
+                finished = run => finished.unwrap_or(Err(Error::Timeout)),
             };
             task_kernel.finalize_run(&task_run_id, result);
         }));
@@ -438,7 +437,6 @@ impl Kernel {
     async fn run_loop(
         &self,
         run_id: String,
-        cancel: CancellationToken,
         provider: Arc<dyn Provider>,
         profile: Option<zf_core::StudioProfile>,
         publish: watch::Sender<TextProgress>,
@@ -711,10 +709,7 @@ impl Kernel {
                     provider.complete(request).await
                 }
             };
-            let response = tokio::select! {
-                _ = cancel.cancelled() => return Err(Error::Cancelled),
-                response = complete => response?,
-            };
+            let response = complete.await?;
             publish.send_if_modified(|progress| std::mem::take(&mut progress.thinking));
             spent_tokens += response.usage.total();
             if let Some(budget) = self.config.runtime.token_budget {
@@ -818,10 +813,7 @@ impl Kernel {
                             match serde_json::from_value(call.arguments.clone()) {
                                 Ok(request) => {
                                     image_attempts += 1;
-                                    let output = tokio::select! {
-                                        _ = cancel.cancelled() => return Err(Error::Cancelled),
-                                        result = backend.clone().generate(request, visual) => result,
-                                    };
+                                    let output = backend.clone().generate(request, visual).await;
                                     output.map(|image| {
                                         generated_image = true;
                                         previews.extend(image.preview);
@@ -842,9 +834,6 @@ impl Kernel {
                     }
                     result
                 } else if call.name == crate::assistant::EDIT_TOOL {
-                    if cancel.is_cancelled() {
-                        return Err(Error::Cancelled);
-                    }
                     let result = rename
                         .as_ref()
                         .ok_or_else(crate::assistant::denied)
@@ -855,8 +844,7 @@ impl Kernel {
                     }
                     result
                 } else {
-                    self.execute_tool(&registry, &mut run, &call, turn, &cancel)
-                        .await
+                    self.execute_tool(&registry, &mut run, &call, turn).await
                 };
                 let (ok, text, value, approved) = match result {
                     Ok((value, approved)) => {
@@ -933,7 +921,6 @@ impl Kernel {
         run: &mut Run,
         call: &ToolCall,
         turn: u32,
-        cancel: &CancellationToken,
     ) -> Result<(Value, bool)> {
         if run.options.canvas_interactions && crate::canvas::is_interaction(&call.name) {
             let prompt = crate::canvas::prompt(&call.name, &call.arguments)?;
@@ -949,10 +936,7 @@ impl Kernel {
                 json!({"turn":turn, "approval":approval}),
             )?;
             loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 let current = self.storage.get_approval(&approval.id)?;
                 if current.status == ApprovalStatus::Pending {
                     continue;
@@ -1026,10 +1010,7 @@ impl Kernel {
                     }),
                 )?;
                 let (approved_source_hash, approved_source_exists) = loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => return Err(Error::Cancelled),
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     let current = self.storage.get_approval(&approval.id)?;
                     match current.status {
                         ApprovalStatus::Approved => {

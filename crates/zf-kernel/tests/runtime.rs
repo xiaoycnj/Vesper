@@ -396,6 +396,53 @@ async fn denied_write_approval_does_not_touch_the_file() {
 }
 
 #[tokio::test]
+async fn cancelling_during_an_approval_wait_cancels_the_run() {
+    let directory = tempfile::tempdir().unwrap();
+    let (kernel, session_id) = kernel(
+        &directory,
+        vec![response(Message::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "call-write".into(),
+                    name: "fs.write".into(),
+                    arguments: json!({"path": "blocked.txt", "content": "nope"}),
+                },
+                ToolCall {
+                    id: "call-done".into(),
+                    name: "task.complete".into(),
+                    arguments: json!({"result": "wrote the file"}),
+                },
+            ],
+        ))],
+        true,
+    );
+    let run = kernel
+        .start_run(&session_id, "write a file".into(), Default::default())
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while kernel
+        .storage()
+        .list_pending_approvals(&run.id)
+        .unwrap()
+        .is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "approval was not requested"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(kernel.cancel_run(&run.id).unwrap());
+    let finished = kernel
+        .wait_for_run(&run.id, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(finished.status, RunStatus::Cancelled);
+    assert_eq!(finished.output, None);
+}
+
+#[tokio::test]
 async fn desktop_timestamps_only_decorate_outbound_user_messages() {
     use chrono::{FixedOffset, SecondsFormat};
     use std::time::Duration;
