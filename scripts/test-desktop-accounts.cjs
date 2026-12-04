@@ -65,14 +65,15 @@ async function main() {
     assert.equal(await setup.locator("h1").textContent(), "Welcome to Vesper");
     await page.screenshot({ path: path.join(directory, "welcome.png"), animations: "disabled" });
     await setup.getByRole("button", { name: "Continue with ChatGPT", exact: true }).click();
-    await setup.getByRole("button", { name: "Continue", exact: true }).click();
     const consent = setup.locator(".setup-consents input").first();
-    await consent.waitFor();
-    assert.equal(await setup.getByRole("button", { name: "Continue", exact: true }).isDisabled(), true);
+    assert.equal(await consent.evaluate(input => input === document.activeElement), true);
+    assert.equal(await setup.getAttribute("data-step"), "welcome");
     assert.equal(rpcCalls.includes("chatgpt.start"), false);
     await consent.check();
-    await setup.getByRole("button", { name: "Continue", exact: true }).click();
     await setup.getByRole("button", { name: "Skip sign-in", exact: true }).click();
+    assert.equal(await setup.getAttribute("data-step"), "language");
+    await setup.getByRole("button", { name: "Continue", exact: true }).click();
+    assert.equal(await setup.getAttribute("data-step"), "check");
     await setup.getByRole("button", { name: "Continue", exact: true }).click();
     await setup.getByRole("button", { name: "Open workbench", exact: true }).click();
     await setup.waitFor({ state: "hidden" });
@@ -100,15 +101,23 @@ async function main() {
       const models = [{ id: "fixture-z", name: "Z first" }, { id: "fixture-a", name: "A second" }];
       const accounts = { accounts: [{ id: "fixture-account", name: "Fixture", active: true,
         connected: true, signed_in: true, plan_usage: true, account_scope: scope }], active_id: "fixture-account" };
+      localStorage.removeItem("zf.workbench.pref.onboarded");
+      let signedIn = false;
       const results = {
-        "chatgpt.restore": accounts, "chatgpt.accounts": accounts,
         "desktop.status": { ready: true, missing_keys: [] },
         "kernel.health": { providers: [provider] },
         "workspace.info": { providers: [{ ...provider, name: "ChatGPT", model: models[0].id, models }] },
+        "desktop.preload": { model_state: "ready" }, "community.status": { connected: false },
+        "chatgpt.start": { attempt_id: "fixture-attempt" },
         "session.list": [], "session.create": { id: "fixture-session", title: "Fixture", metadata: {} },
       };
       window.fetch = (input, init) => {
         const request = input === "/rpc" && init?.body && JSON.parse(init.body);
+        if (["chatgpt.accounts", "chatgpt.restore", "chatgpt.poll"].includes(request?.method)) {
+          if (request.method === "chatgpt.poll") signedIn = true;
+          return Promise.resolve(Response.json({ jsonrpc: "2.0", id: request.id,
+            result: signedIn ? accounts : { accounts: [] } }));
+        }
         if (request?.method === "run.start") {
           window.vesperSmokeRunOptions = request.params.options;
           return Promise.resolve(Response.json({ jsonrpc: "2.0", id: request.id,
@@ -121,7 +130,20 @@ async function main() {
       };
     });
     await page.reload();
-    await page.locator("#astra-boot").waitFor({ state: "hidden" });
+    await setup.getByRole("button", { name: "Continue with ChatGPT", exact: true }).waitFor();
+    await setup.locator(".setup-consents input").check();
+    await setup.getByRole("button", { name: "Continue with ChatGPT", exact: true }).click();
+    await setup.locator(".setup-language + .choice-trigger").waitFor();
+    assert.equal(await setup.getAttribute("data-step"), "language");
+    assert.equal(await setup.locator(".chatgpt-signin").count(), 0);
+    await setup.getByRole("button", { name: "Continue", exact: true }).click();
+    assert.equal(await setup.getAttribute("data-step"), "check");
+    await setup.getByRole("button", { name: "Continue", exact: true }).click();
+    await setup.getByRole("button", { name: "Open workbench", exact: true }).click();
+    await setup.waitFor({ state: "hidden" });
+    await page.locator("#profile-launch .provider-openai").waitFor();
+    assert.match(await page.locator("#profile-launch").innerText(), /Fixture/);
+    assert.equal(await page.locator("#status-dialog[open]").count(), 0);
     await page.locator("#model-pill").click();
     await page.locator("#reasoning-popover .reasoning-model").click();
     const picker = page.locator("#model-picker");

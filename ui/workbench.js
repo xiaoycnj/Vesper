@@ -1367,10 +1367,11 @@ async function confirmDelete(button) {
 
 async function connectDesktop(warm) {
   const [current, chatgpt] = await Promise.all([
-    rpc("community.status"), rpc("chatgpt.accounts").catch(() => null),
+    rpc("community.status").catch(() => null), rpc("chatgpt.accounts").catch(() => null),
   ]);
-  community.setSession(current);
-  await updateAccountScope(current);
+  community.setSession(current ?? { connected: false });
+  community.setChatGpt(chatgpt);
+  await updateAccountScope(current ?? { connected: false });
   const nextScope = chatgpt?.accounts.find(row => row.active && row.connected)?.account_scope ?? null;
   if (state.chatGptAccountScope && state.chatGptAccountScope !== nextScope) {
     studio.hide();
@@ -1473,6 +1474,7 @@ const modelPicker=createAstraComposer({
     if (plan) {
       try {
         const result = await rpc("chatgpt.models", { account_id: plan.account_scope.slice("chatgpt:".length) });
+        if (result.catalog_error) throw new Error([t(result.catalog_error), result.catalog_diagnostic].filter(Boolean).join(" · "));
         return { models: result.models.map(model => model.slug) };
       } finally {
         await connectDesktop();

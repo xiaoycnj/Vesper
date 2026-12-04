@@ -336,3 +336,5 @@ html[data-motion="off"] :is(.setup-prism, .setup-rays, .setup-layout, .setup-cop
 .onboarding[data-step="welcome"] .setup-copy h1 { margin-top: 14px; font-size: 30px; letter-spacing: 0; }
 .onboarding[data-step="welcome"] .setup-lead { margin-bottom: 24px; }
 .vesper-skip { margin-top: 12px; }
+.welcome-consents { text-align: start; margin: 0 0 13px; }
+.welcome-consents .community-feedback:empty { display: none; }

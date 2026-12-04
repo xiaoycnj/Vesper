@@ -38,6 +38,8 @@ const REGISTRATION_CLIENT: &str = "dynamic_agent_client";
 const CALLBACK: &str = "/auth/callback";
 const LIFETIME: Duration = Duration::from_secs(300);
 const MAX_RESPONSE: usize = 256 * 1024;
+// Catalog entries include large model metadata even when only three fields are needed.
+const MAX_MODEL_CATALOG: usize = 8 * 1024 * 1024;
 pub(crate) const VAULT_FILE: &str = "chatgpt-accounts.dpapi";
 
 pub(crate) struct ChatGptAuth {
@@ -48,6 +50,7 @@ pub(crate) struct ChatGptAuth {
     pub(crate) test_api_base: Option<String>,
     pending: Option<Attempt>,
     retry: Option<Registration>,
+    catalog_issue: Option<(&'static str, Option<String>)>,
 }
 
 #[derive(Clone)]
@@ -89,9 +92,9 @@ struct ModelCatalogResponse {
 
 #[derive(Deserialize)]
 struct ModelCatalogEntry {
-    slug: String,
-    display_name: String,
-    visibility: String,
+    slug: Option<String>,
+    display_name: Option<String>,
+    visibility: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -210,6 +213,7 @@ impl ChatGptAuth {
             test_api_base: None,
             pending: None,
             retry: None,
+            catalog_issue: None,
         })
     }
 
@@ -222,7 +226,7 @@ impl ChatGptAuth {
         let account_id = params["account_id"].as_str();
         let attempt_id = params["attempt_id"].as_str();
         match method {
-            "chatgpt.accounts" => Ok(self.read_vault()?.public()),
+            "chatgpt.accounts" => self.public_accounts(),
             "chatgpt.select" => {
                 let id = account_id.ok_or("chatgptAccountMissing")?;
                 let mut vault = self.read_vault()?;
@@ -236,12 +240,26 @@ impl ChatGptAuth {
             }
             "chatgpt.models" => {
                 let id = account_id.ok_or("chatgptAccountMissing")?;
-                let models = self.refresh_models(id).await?;
-                Ok(json!({"account_id":id,"models":models}))
+                if self.read_vault()?.active.as_deref() != Some(id) {
+                    return Err("providerAccountChanged");
+                }
+                let result = self.refresh_models(id).await;
+                let mut public = self.public_accounts()?;
+                public["account_id"] = json!(id);
+                match result {
+                    Ok(models) => public["models"] = json!(models),
+                    Err(error) => public["catalog_error"] = json!(error),
+                }
+                Ok(public)
             }
             "chatgpt.start" => {
-                self.begin(account_id, params["retry"] == true, open_browser)
-                    .await
+                self.begin(
+                    account_id,
+                    params["retry"] == true,
+                    params["consent"] == true,
+                    open_browser,
+                )
+                .await
             }
             "chatgpt.poll" => {
                 let result = self.poll(attempt_id).await?;
@@ -263,8 +281,11 @@ impl ChatGptAuth {
             }
             "chatgpt.restore" => self.sync_active_catalog().await,
             "chatgpt.signOut" => {
-                self.sign_out(account_id.ok_or("chatgptAccountMissing")?)
-                    .await
+                let id = account_id.ok_or("chatgptAccountMissing")?;
+                if self.read_vault()?.active.as_deref() == Some(id) {
+                    self.catalog_issue = None;
+                }
+                self.sign_out(id).await
             }
             _ => Err("chatgptProtocol"),
         }
@@ -321,7 +342,19 @@ impl ChatGptAuth {
             .collect())
     }
 
+    fn public_accounts(&self) -> Result<Value> {
+        let mut public = self.read_vault()?.public();
+        if let Some((error, diagnostic)) = &self.catalog_issue {
+            public["catalog_error"] = json!(error);
+            if let Some(diagnostic) = diagnostic {
+                public["catalog_diagnostic"] = json!(diagnostic);
+            }
+        }
+        Ok(public)
+    }
+
     async fn sync_active_catalog(&mut self) -> Result<Value> {
+        self.catalog_issue = None;
         let vault = self.read_vault()?;
         let error = if let Some(id) = vault.active.as_deref() {
             if vault
@@ -330,18 +363,18 @@ impl ChatGptAuth {
                 .as_ref()
                 .is_some_and(Tokens::plan_usage)
             {
-                self.refresh_models(id).await.err()
+                let _ = self.refresh_models(id).await;
+                None
             } else {
                 self.refresh().await.err()
             }
         } else {
             None
         };
-        let mut public = self.read_vault()?.public();
         if let Some(error) = error {
-            public["catalog_error"] = json!(error);
+            self.catalog_issue = Some((error, None));
         }
-        Ok(public)
+        self.public_accounts()
     }
 
     pub(crate) async fn access_token_for(&mut self, id: &str) -> Result<String> {
@@ -379,7 +412,16 @@ impl ChatGptAuth {
         Ok((self.api_endpoint("responses"), token))
     }
 
-    pub(crate) async fn refresh_models(&mut self, id: &str) -> Result<Vec<ChatGptModel>> {
+    async fn refresh_models(&mut self, id: &str) -> Result<Vec<ChatGptModel>> {
+        self.catalog_issue = None;
+        let result = self.fetch_models(id).await;
+        if let Err(error) = &result {
+            self.catalog_issue.get_or_insert((error, None));
+        }
+        result
+    }
+
+    async fn fetch_models(&mut self, id: &str) -> Result<Vec<ChatGptModel>> {
         let token = self.access_token_for(id).await?;
         let response = self
             .client
@@ -388,11 +430,13 @@ impl ChatGptAuth {
             .send()
             .await
             .map_err(|_| "chatgptCatalogNetwork")?;
-        if response.status() != StatusCode::OK {
-            if matches!(
-                response.status(),
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-            ) {
+        let status = response.status();
+        if status != StatusCode::OK {
+            self.catalog_issue = Some((
+                "chatgptCatalogUnavailable",
+                Some(format!("HTTP {}", status.as_u16())),
+            ));
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 let mut vault = self.read_vault()?;
                 if let Some(account) = vault.accounts.iter_mut().find(|account| account.id == id) {
                     account.models.clear();
@@ -401,26 +445,27 @@ impl ChatGptAuth {
             }
             return Err("chatgptCatalogUnavailable");
         }
-        let catalog: ModelCatalogResponse = read_json(response)
+        let catalog: ModelCatalogResponse = read_json_bounded(response, MAX_MODEL_CATALOG)
             .await
             .map_err(|_| "chatgptCatalogProtocol")?;
         let mut models = Vec::new();
         for entry in catalog
             .models
             .into_iter()
-            .filter(|entry| entry.visibility == "list")
+            .filter(|entry| entry.visibility.as_deref() == Some("list"))
         {
-            if !valid_model_slug(&entry.slug)
-                || !friendly(&entry.display_name)
-                || models
-                    .iter()
-                    .any(|model: &ChatGptModel| model.slug == entry.slug)
+            let (Some(slug), Some(display_name)) = (entry.slug, entry.display_name) else {
+                continue;
+            };
+            if !valid_model_slug(&slug)
+                || !friendly(&display_name)
+                || models.iter().any(|model: &ChatGptModel| model.slug == slug)
             {
                 continue;
             }
             models.push(ChatGptModel {
-                slug: entry.slug,
-                display_name: entry.display_name.chars().take(120).collect(),
+                slug,
+                display_name: display_name.chars().take(120).collect(),
             });
             if models.len() >= 500 {
                 break;
@@ -438,6 +483,9 @@ impl ChatGptAuth {
         }
         account.models.clone_from(&models);
         self.save(&vault)?;
+        if models.is_empty() {
+            return Err("chatgptCatalogEmpty");
+        }
         Ok(models)
     }
 
@@ -465,6 +513,7 @@ impl ChatGptAuth {
         &mut self,
         account_id: Option<&str>,
         retry: bool,
+        consent: bool,
         browser: impl FnOnce(&Url) -> std::result::Result<(), &'static str>,
     ) -> Result<Value> {
         let vault = self.read_vault()?;
@@ -516,6 +565,9 @@ impl ChatGptAuth {
             ]);
             if registration.is_none() {
                 query.append_pair("agent_name_hint", "Vesper");
+            }
+            if consent && registration.is_some() {
+                query.append_pair("prompt", "consent");
             }
             if let Some(tokens) = account.and_then(|account| account.tokens.as_ref()) {
                 query.append_pair("id_token_hint", &tokens.id_token);
@@ -1044,10 +1096,14 @@ async fn receive(
     )
 }
 
-async fn read_json<T: DeserializeOwned>(mut response: Response) -> Result<T> {
+async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T> {
+    read_json_bounded(response, MAX_RESPONSE).await
+}
+
+async fn read_json_bounded<T: DeserializeOwned>(mut response: Response, limit: usize) -> Result<T> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "chatgptNetwork")? {
-        if chunk.len() > MAX_RESPONSE.saturating_sub(body.len()) {
+        if chunk.len() > limit.saturating_sub(body.len()) {
             return Err("chatgptProtocol");
         }
         body.extend_from_slice(&chunk);
@@ -1147,7 +1203,8 @@ mod tests {
                         _ => panic!("unexpected account credential"),
                     };
                     Json(json!({"models":[
-                        {"slug":slug,"display_name":"Z first","visibility":"list"},
+                        {"slug":slug,"display_name":"Z first","visibility":"list","extra_metadata":"x".repeat(850_000)},
+                        {"slug":"no-display-name","visibility":"list"},
                         {"slug":"hidden","display_name":"Hidden","visibility":"hidden"},
                         {"slug":"fixture-shared","display_name":"A second","visibility":"list"},
                         {"slug":slug,"display_name":"Duplicate","visibility":"list"}
@@ -1460,7 +1517,7 @@ mod tests {
     ) -> (String, BTreeMap<String, String>) {
         let mut params = None;
         let result = auth
-            .begin(account, retry, |url| {
+            .begin(account, retry, false, |url| {
                 assert_eq!(url.path(), "/api/accounts/authorize");
                 params = Some(url.query_pairs().into_owned().collect::<BTreeMap<_, _>>());
                 Ok(())

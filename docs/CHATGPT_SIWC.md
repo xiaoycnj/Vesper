@@ -12,6 +12,6 @@ Credential storage is local to the current Windows user and protected with DPAPI
 
 After OpenAI grants both `resource.invoke` and `chatgpt.tokens.use.direct`, Vesper reads the active account's visible models from the official `/v1/models` endpoint. Inference uses `/v1/responses` with `stream: true` and `store: false`. Model choices stay bound to the active account and do not fall back to an API key. OpenAI determines account eligibility and available usage.
 
-Local tests use a mock issuer, a test-only signing key under `crates/zf-desktop/tests/fixtures/`, and mock model and Responses endpoints. The desktop smoke test checks package startup, the account interface, and model selection with fixtures. Real ChatGPT authorization and plan inference have not been verified for the public Vesper release.
+Local tests use a mock issuer, a test-only signing key under `crates/zf-desktop/tests/fixtures/`, and mock model and Responses endpoints. The desktop smoke test checks package startup, the account interface, and model selection with fixtures. The official model catalog was also checked with an existing grant. A new real ChatGPT authorization and real plan inference were outside this release's tests.
 
 [OpenAI Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) · [Models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)

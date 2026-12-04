@@ -34,7 +34,7 @@ function loginField(name, label, type) {
   return labelNode;
 }
 
-function loginForm(rpc, onConnected, afterButton, onIssue, target) {
+function loginForm(rpc, onConnected, afterButton, onIssue, target, canAuthorize = () => true) {
   const form = element("form", "community-login");
   const message = notice();
   const controls = element("div", "setup-actions");
@@ -50,6 +50,7 @@ function loginForm(rpc, onConnected, afterButton, onIssue, target) {
   if (target) form.elements.namedItem("username").value = target.username;
   form.addEventListener("submit", async event => {
     event.preventDefault();
+    if (!canAuthorize()) return;
     const username = form.elements.namedItem("username");
     const password = form.elements.namedItem("password");
     const credentials = { username: username.value.trim(), password: password.value,
@@ -76,12 +77,6 @@ function loginForm(rpc, onConnected, afterButton, onIssue, target) {
     }
   });
   return form;
-}
-
-function connectedRow(session) {
-  const row = element("div", "community-connected");
-  row.append(element("span", "community-glint", "✓"), element("strong", "", t("communitySignedIn", { name: session.username })));
-  return row;
 }
 
 function crystal() {
@@ -124,8 +119,8 @@ function themeChoices() {
 
 export function createCommunity({ rpc, openDialog, dialog, updateLocale, accountChanged, chatGptChanged, showStatus, onboardAssistant, openSettings, openPersonalization }) {
   let session = { connected: false };
+  let chatGptAccount;
   let step = "welcome";
-  let skipAccount = false;
   let openModelsAfterSetup = false;
   let assistantDraft = "";
   let setupAccepted = false;
@@ -138,19 +133,32 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
 
   function setSession(value) {
     session = value;
-    const label = trigger.querySelector("span:last-child");
-    trigger.classList.toggle("has-account", Boolean(value.account_id));
-    trigger.title = value.username || "";
-    if (value.account_id) {
-      delete label.dataset.i18n;
-      label.textContent = value.display_name || value.username;
-    } else {
-      label.dataset.i18n = value.has_accounts ? "communitySwitchAccount" : "signIn";
-      label.textContent = t(label.dataset.i18n);
-    }
+    renderIdentity();
   }
 
-  function oauthForm(onConnected, live, target) {
+  function setChatGpt(value) {
+    chatGptAccount = value?.accounts?.find(row => row.active && row.connected);
+    renderIdentity();
+  }
+
+  function renderIdentity() {
+    const label = element("span");
+    const identity = chatGptAccount
+      ? { title: chatGptAccount.name || chatGptAccount.email || "ChatGPT", provider: "openai" }
+      : session.account_id ? { title: session.display_name || session.username, provider: "zhufeng" } : null;
+    trigger.classList.toggle("has-account", Boolean(identity));
+    trigger.title = identity?.title || "";
+    if (identity) {
+      delete label.dataset.i18n;
+      label.textContent = identity.title;
+    } else {
+      label.dataset.i18n = session.has_accounts ? "communitySwitchAccount" : "signIn";
+      label.textContent = t(label.dataset.i18n);
+    }
+    trigger.replaceChildren(identity ? accountBadge(identity.title, identity.provider) : icon("person"), label);
+  }
+
+  function oauthForm(onConnected, live, target, canAuthorize = () => true) {
     const area = element("div", "oauth-form");
     const feedback = notice();
     const helps = element("p", "", t("signInOAuthHelp"));
@@ -166,6 +174,7 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     area.append(helps, options, feedback, cancel);
 
     async function start(provider) {
+      if (!canAuthorize()) return;
       cancelled = false;
       for (const item of buttons) item.node.disabled = true;
       cancel.hidden = false;
@@ -210,14 +219,14 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     } };
   }
 
-  function signInMethods(onConnected, afterButton, live, target) {
+  function signInMethods(onConnected, afterButton, live, target, canAuthorize) {
     const section = element("div", "signin-methods");
     const tabs = element("div", "signin-tabs");
     tabs.setAttribute("role", "group");
     tabs.setAttribute("aria-label", t("signIn"));
     const pane = element("div", "signin-pane");
-    const password = loginForm(rpc, onConnected, null, showStatus, target);
-    const oauth = oauthForm(onConnected, live, target);
+    const password = loginForm(rpc, onConnected, null, showStatus, target, canAuthorize);
+    const oauth = oauthForm(onConnected, live, target, canAuthorize);
     const modes = [button("signInPassword", () => select(0)), button("signInOAuth", () => select(1))];
     function select(index) {
       modes.forEach((control, position) => control.setAttribute("aria-pressed", String(index === position)));
@@ -236,7 +245,7 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     return section;
   }
 
-  function accountCenter({ onCommunity, onChatGpt, authorize, onApi, compact = false } = {}) {
+  function accountCenter({ onCommunity, onChatGpt, authorize, canAuthorize, onApi, compact = false } = {}) {
     const center = element("section", "vesper-account-center");
     const methods = element("div", "vesper-account-methods");
     const form = element("div", "vesper-community-form");
@@ -252,13 +261,13 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
         useCommunity.setAttribute("aria-expanded", String(!form.hidden));
         if (!form.hidden) form.querySelector("input")?.focus();
       };
-      if (authorize) authorize();
+      if (authorize) authorize(open);
       else open();
     }, "account-method");
     useCommunity.setAttribute("aria-expanded", String(!form.hidden));
     useCommunity.prepend(providerIcon("zhufeng"));
-    if (!authorize) form.append(signInMethods(onCommunity, null, () => center.isConnected && !form.hidden &&
-      (!center.closest("dialog") || center.closest("dialog").open)));
+    form.append(signInMethods(onCommunity, null, () => center.isConnected && !form.hidden &&
+      (!center.closest("dialog") || center.closest("dialog").open), undefined, canAuthorize));
     const chatgpt = chatGptAccounts(rpc, { compact, onChanged: onChatGpt, authorize });
     methods.append(chatgpt, google, useCommunity, form);
     if (onApi) {
@@ -419,6 +428,7 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     if (menuBusy) return;
     menuBusy = true;
     try {
+      if (chatGptAccount) { await manageAccounts(); return; }
       const snapshot = await rpc("community.accounts");
       if (snapshot.accounts.length === 0) { showLogin(); return; }
       setSession(snapshot.accounts.find(account => account.account_id === snapshot.active_id) ?? { connected: false, has_accounts: true });
@@ -440,7 +450,10 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
         await accountChanged(value, "identity");
         await reload();
       },
-      onChatGpt: chatGptChanged,
+      onChatGpt: value => {
+        if (value) setChatGpt(value);
+        return chatGptChanged();
+      },
       onApi: () => openSettings("models"),
     }), list, feedback);
     let confirmation = confirmId;
@@ -513,8 +526,8 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     const top = element("div", "setup-top");
     const steps = element("ol", "setup-steps");
     steps.setAttribute("aria-label", t("oobeGuide"));
-    const stepsList = [["welcome", "accountsCenter"], ["language", "oobeLanguageStep"], ["privacy", "oobePrivacyStep"],
-      ["account", "oobeAccountStep"], ["check", "oobeCheckStep"], ["intro", "oobeIntroStep"]];
+    const stepsList = [["welcome", "accountsCenter"], ["language", "oobeLanguageStep"],
+      ["check", "oobeCheckStep"], ["intro", "oobeIntroStep"]];
     for (const [id, label] of stepsList) {
       const item = element("li", "", t(label));
       if (step === id) item.setAttribute("aria-current", "step");
@@ -536,8 +549,6 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     const page = {
       language: ["oobeLanguageTitle", "oobeLanguageHelp"],
       welcome: ["accountWelcome", "accountWelcomeDetail"],
-      privacy: ["oobePrivacyTitle", "oobePrivacyHelp"],
-      account: ["oobeAccountTitle", "oobeAccountHelp"],
       check: ["oobeCheckTitle", "oobeCheckHelp"],
       intro: ["oobeIntroTitle", "oobeIntroHelp"],
     }[step];
@@ -556,12 +567,38 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
       brand.src = "/brand/vesper.png";
       brand.alt = "";
       copy.prepend(brand);
-      const proceed = () => { skipAccount = false; openModelsAfterSetup = false; next(); };
-      copy.append(accountCenter({ compact: true, authorize: proceed, onApi: () => {
-        skipAccount = true;
-        openModelsAfterSetup = true;
+      const feedback = notice();
+      const checks = element("div", "setup-consents welcome-consents");
+      const consent = element("input");
+      consent.type = "checkbox";
+      consent.checked = setupAccepted;
+      const consentLabel = element("label", "setup-consent");
+      consentLabel.append(consent, element("span", "", t("oobePrivacyConsent")));
+      consent.addEventListener("change", () => { setupAccepted = consent.checked; feedback.textContent = ""; });
+      checks.append(privacyTerms(), consentLabel, feedback);
+      const canAuthorize = () => {
+        if (setupAccepted) return true;
+        feedback.textContent = t("oobeAcceptBeforeContinuing");
+        consent.focus();
+        return false;
+      };
+      const authorize = action => { if (canAuthorize()) action(); };
+      const advance = (models = false) => {
+        openModelsAfterSetup = models;
         next();
-      } }), button("oobeSkip", () => { skipAccount = true; openModelsAfterSetup = false; next(); }, "text-button vesper-skip"));
+      };
+      const account = accountCenter({ compact: true, authorize, canAuthorize, onApi: () => authorize(() => advance(true)),
+        onCommunity: value => { if (copy.isConnected) { setSession(value); advance(); } },
+        onChatGpt: value => {
+          if (!copy.isConnected) return;
+          setChatGpt(value);
+          if (chatGptAccount) advance();
+        },
+      });
+      const continueAccount = button("oobeContinue", () => authorize(() => advance()), "primary-button");
+      continueAccount.hidden = !chatGptAccount && !session.connected;
+      copy.append(checks, account, continueAccount,
+        button("oobeSkip", () => authorize(() => advance()), "text-button vesper-skip"));
       const theme = button("oobeTheme", () => {
         setPref("theme", document.documentElement.dataset.theme === "dark" ? "light" : "dark");
         applyTheme();
@@ -579,50 +616,6 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
       const actions = element("div", "setup-actions");
       actions.append(button("oobeContinue", next, "primary-button"), button("oobeBack", () => { step = "welcome"; drawOnboarding(onFinish); }));
       copy.append(themeChoices(), actions);
-    } else if (step === "privacy") {
-      const checks = element("div", "setup-consents");
-      for (const [key, label] of [["privacy", "oobePrivacyConsent"], ["activity", "oobeActivityConsent"]]) {
-        const row = element("label", "setup-consent");
-        const input = element("input");
-        input.type = "checkbox";
-        input.checked = key === "privacy" ? setupAccepted : setupActivity;
-        input.addEventListener("change", () => {
-          if (key === "privacy") setupAccepted = input.checked;
-          else setupActivity = input.checked;
-        });
-        row.append(input, element("span", "", t(label)));
-        checks.append(row);
-      }
-      const actions = element("div", "setup-actions");
-      const proceed = button("oobeContinue", () => {
-        if (!skipAccount) next();
-        else { step = "check"; drawOnboarding(onFinish); }
-      }, "primary-button");
-      proceed.disabled = !setupAccepted;
-      checks.querySelector('input[type="checkbox"]').addEventListener("change", () => { proceed.disabled = !setupAccepted; });
-      const back = button("oobeBack", () => { step = "language"; drawOnboarding(onFinish); });
-      actions.append(proceed, back);
-      copy.append(privacyTerms(), checks, actions, element("p", "setup-foot", t("oobePrivacyDetail")));
-    } else if (step === "account") {
-      const back = button("oobeBack", () => { step = "privacy"; drawOnboarding(onFinish); });
-      let continueWithoutCommunity;
-      if (session.connected) {
-        const actions = element("div", "setup-actions");
-        actions.append(button("oobeContinue", next, "primary-button"), back);
-        copy.append(connectedRow(session), actions);
-      } else {
-        const actions = element("div", "setup-actions");
-        continueWithoutCommunity = button("oobeSkip", next);
-        actions.append(continueWithoutCommunity, back);
-        copy.append(actions);
-      }
-      copy.insertBefore(accountCenter({ compact: true,
-        onCommunity: value => { setSession(value); drawOnboarding(onFinish); },
-        onChatGpt: value => {
-          if (continueWithoutCommunity && value?.accounts?.some(row => row.active && row.connected)) continueWithoutCommunity.textContent = t("oobeContinue");
-        },
-      }), copy.querySelector(".setup-actions"));
-      copy.append(element("p", "setup-foot", t("communityPrivacy")));
     } else if (step === "check") {
       const status = element("div", "setup-checks");
       status.setAttribute("role", "status");
@@ -638,7 +631,7 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
       const continueButton = button("oobeContinue", next, "primary-button");
       continueButton.disabled = true;
       const retry = button("oobeRetry", () => drawOnboarding(onFinish));
-      const back = button("oobeBack", () => { step = "account"; drawOnboarding(onFinish); });
+      const back = button("oobeBack", () => { step = "language"; drawOnboarding(onFinish); });
       const later = button("oobeCheckContinueAnyway", next);
       const feedback = notice();
       retry.hidden = later.hidden = true;
@@ -688,7 +681,13 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
           drawOnboarding(onFinish);
       });
       actions.append(enter, back);
-      copy.append(field, message, actions);
+      const activity = element("input");
+      activity.type = "checkbox";
+      activity.checked = setupActivity;
+      activity.addEventListener("change", () => { setupActivity = activity.checked; });
+      const activityLabel = element("label", "setup-consent");
+      activityLabel.append(activity, element("span", "", t("oobeActivityConsent")));
+      copy.append(field, activityLabel, message, actions);
     }
     if (focus) heading.focus();
   }
@@ -748,8 +747,13 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     root.hidden = false;
     drawOnboarding(onFinish);
     try {
-      setSession(await rpc("community.status"));
-      if (!root.hidden && step === "account" && session.connected) drawOnboarding(onFinish);
+      const [current, chatgpt] = await Promise.allSettled([rpc("community.status"), rpc("chatgpt.accounts")]);
+      if (current.status === "fulfilled") setSession(current.value);
+      if (chatgpt.status === "fulfilled") setChatGpt(chatgpt.value);
+      if (!root.hidden && step === "welcome" && (session.connected || chatGptAccount)) {
+        const control = root.querySelector(".setup-copy > .primary-button");
+        if (control) control.hidden = false;
+      }
     } catch { /* The welcome form can replace an unreadable saved session. */ }
   }
 
@@ -868,5 +872,5 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     void load();
   }
 
-  return { firstRun, manage, openMenu, manageAccounts, accountSettings, setSession };
+  return { firstRun, manage, openMenu, manageAccounts, accountSettings, setSession, setChatGpt };
 }

@@ -10,7 +10,7 @@
 
 1. 下载预发行版中的 `Vesper-0.1.10-accounts-preview.1-windows-x64.zip`，把整个 ZIP 解压到一个可写的新文件夹。
 2. 双击 `Vesper.exe`。把随包的 `WebView2Loader.dll` 留在 EXE 旁边。若窗口提示缺少运行时，安装 [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download-section) 后重试。
-3. 完成首次引导。可以登录朱峰社区、连接 ChatGPT 或跳过登录。自备 API Key 的服务商在「设置 → 模型」配置，之后在聊天输入区切换模型。
+3. 在欢迎页连接 ChatGPT、登录朱峰社区或跳过，再完成首次设置。自备 API Key 的服务商在「设置 → 模型」配置，之后在聊天输入区切换模型。
 
 便携版会在解压目录初始化 `config.toml` 和本地数据。可用 `Vesper.exe --config <配置文件的绝对路径>` 打开另一份配置。截图来自 Windows 首次启动烟测，未登录账号。
 
@@ -28,7 +28,7 @@
 
 Vesper 使用 OpenAI 的官方开源授权流程，在系统浏览器完成授权。只有实际获授套餐权限且目录返回可用模型时，ChatGPT 才会出现在模型选择器中。凭据由 Windows DPAPI 加密，已绑定的会话按账号隔离。套餐请求失败时不会自动改走 API Key。[授权说明](docs/CHATGPT_SIWC.md)
 
-**本预发行版已通过 Windows 启动与界面烟测、模拟 OAuth、套餐目录及 SSE 测试。真实 ChatGPT 登录和套餐推理尚未实测，OpenAI 是否接受公开发行版的注册仍待确认。Google 登录暂未开放。**
+本预发行版覆盖 Windows 启动与界面烟测、模拟 OAuth、套餐目录及 SSE 测试。开发验收用已有授权验证了官方模型目录。全新 ChatGPT 授权以及真实套餐推理未在本次发布中测试。Google 登录暂未开放。
 
 ## 从源码构建
 

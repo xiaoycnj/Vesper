@@ -52,10 +52,8 @@ export function chatGptAccounts(rpc, { compact = false, onChanged, onConnected, 
     list.inert = busy;
   };
 
-  const add = action(t("accountContinueChatGPT"), () => {
-    if (authorize) authorize(() => void start());
-    else void start();
-  }, "chatgpt-signin account-method");
+  const gated = act => () => authorize ? authorize(act) : act();
+  const add = action(t("accountContinueChatGPT"), gated(() => void start()), "chatgpt-signin account-method");
   add.prepend(providerIcon("openai"));
   add.setAttribute("data-oai-siwc-button", "");
   function stopWaiting(message) {
@@ -67,7 +65,7 @@ export function chatGptAccounts(rpc, { compact = false, onChanged, onConnected, 
   }
   const cancel = action(t("cancel"), () => stopWaiting("chatgptCancelled"));
   const reportBrowserError = action(t("chatgptBrowserRejected"), () => stopWaiting("chatgptBrowserRejectedHelp"));
-  const retry = action(t("chatgptRetry"), () => void start(retryAccount ?? undefined, true));
+  const retry = action(t("chatgptRetry"), gated(() => void start(retryAccount ?? undefined, true)));
   cancel.hidden = retry.hidden = reportBrowserError.hidden = true;
 
   function render(value) {
@@ -88,8 +86,11 @@ export function chatGptAccounts(rpc, { compact = false, onChanged, onConnected, 
       const options = element("div", "chatgpt-account-actions");
       if (!row.active || !row.connected) {
         options.append(row.connected
-          ? action(t("communitySwitchAccount"), () => void change("chatgpt.select", row.id))
-          : action(t("chatgptContinueAccount"), () => void start(row.id)));
+          ? action(t("communitySwitchAccount"), gated(() => void change("chatgpt.select", row.id)))
+          : action(t("chatgptContinueAccount"), gated(() => void start(row.id))));
+      }
+      if (row.active && row.connected && !row.plan_usage && !compact) {
+        options.append(action(t("chatgptGrantPlan"), () => void start(row.id, false, true)));
       }
       if (row.active && row.plan_usage && !compact) {
         options.append(action(t("chatgptRefreshCatalog"), () => void change("chatgpt.models", row.id)),
@@ -104,14 +105,19 @@ export function chatGptAccounts(rpc, { compact = false, onChanged, onConnected, 
     if (accounts.some(row => row.active && row.connected)) onConnected?.();
   }
 
-  async function start(account, reuse = false) {
+  function reportCatalog(value, fallback = "") {
+    update(value.catalog_error || fallback, Boolean(value.catalog_error));
+    if (value.catalog_diagnostic && isLive()) status.append(` · ${value.catalog_diagnostic}`);
+  }
+
+  async function start(account, reuse = false, consent = false) {
     if (busy) return;
     busy = true;
     retryAccount = undefined;
     update("chatgptOpening");
     let id;
     try {
-      const started = await rpc("chatgpt.start", {account_id: account, retry: reuse});
+      const started = await rpc("chatgpt.start", {account_id: account, retry: reuse, consent});
       id = attemptId = started.attempt_id;
       update("chatgptWaiting");
       while (attemptId === id && isLive()) {
@@ -122,7 +128,7 @@ export function chatGptAccounts(rpc, { compact = false, onChanged, onConnected, 
         if (!result.pending) {
           attemptId = undefined;
           render(result);
-          update(result.catalog_error || "chatgptConnected", Boolean(result.catalog_error));
+          reportCatalog(result, "chatgptConnected");
           await onChanged?.(result);
           return;
         }
@@ -157,9 +163,9 @@ export function chatGptAccounts(rpc, { compact = false, onChanged, onConnected, 
       const snapshot = result.accounts ? result : await rpc("chatgpt.accounts");
       render(snapshot);
       await onChanged?.(snapshot);
-      update(result.catalog_error || "", Boolean(result.catalog_error));
+      reportCatalog(result);
     } catch (error) {
-      await onChanged?.().catch(() => {});
+      await Promise.resolve(onChanged?.()).catch(() => {});
       update(error.message, true);
     } finally {
       busy = false;
@@ -191,7 +197,9 @@ export function chatGptAccounts(rpc, { compact = false, onChanged, onConnected, 
   panel.append(controls, list, status);
   queueMicrotask(async () => {
     try {
-      render(await rpc("chatgpt.accounts"));
+      const snapshot = await rpc("chatgpt.accounts");
+      render(snapshot);
+      if (!busy) reportCatalog(snapshot);
     } catch (error) {
       if (!busy && isLive()) {
         update(error.message, true);
