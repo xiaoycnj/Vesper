@@ -4,8 +4,6 @@ use flate2::{write::GzEncoder, Compression};
 use walkdir::WalkDir;
 use zf_core::{Error, Result};
 
-use crate::safe_join;
-
 #[derive(Debug, Clone)]
 pub struct BackupManager {
     pub excludes: Vec<String>,
@@ -108,13 +106,15 @@ impl BackupManager {
             .map_err(|error| Error::Tool(error.to_string()))?
         {
             let mut entry = entry.map_err(|error| Error::Tool(error.to_string()))?;
-            let relative = entry
-                .path()
+            let unpacked = entry
+                .unpack_in(destination)
                 .map_err(|error| Error::Tool(error.to_string()))?;
-            let target = safe_join(destination, &relative.to_string_lossy())?;
-            entry
-                .unpack(target)
-                .map_err(|error| Error::Tool(error.to_string()))?;
+            if !unpacked {
+                return Err(Error::PolicyDenied(format!(
+                    "archive entry escapes the destination: {}",
+                    String::from_utf8_lossy(&entry.path_bytes())
+                )));
+            }
         }
         Ok(())
     }
@@ -137,6 +137,32 @@ mod tests {
         manager.restore(&archive, &restored).unwrap();
         assert_eq!(
             std::fs::read_to_string(restored.join("a.txt")).unwrap(),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn restore_keeps_a_rooted_entry_inside_the_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("backup.tar.gz");
+        let name = b"/vesper-restore-rooted/a.txt";
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..name.len()].copy_from_slice(name);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(5);
+        header.set_mode(0o644);
+        header.set_cksum();
+        let encoder = GzEncoder::new(File::create(&archive).unwrap(), Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        builder.append(&header, &b"hello"[..]).unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let restored = directory.path().join("restored");
+        BackupManager::default()
+            .restore(&archive, &restored)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(restored.join("vesper-restore-rooted/a.txt")).unwrap(),
             "hello"
         );
     }

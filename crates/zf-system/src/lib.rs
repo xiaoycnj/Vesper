@@ -17,13 +17,9 @@ use zf_core::{Error, Result};
 
 pub fn safe_join(root: &Path, relative: &str) -> Result<PathBuf> {
     let path = Path::new(relative);
-    if path.is_absolute()
-        || path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir | std::path::Component::Prefix(_)
-            )
-        })
+    let mut components = path.components().peekable();
+    if components.peek().is_none()
+        || !components.all(|component| matches!(component, std::path::Component::Normal(_)))
     {
         return Err(Error::PolicyDenied("path escapes root".into()));
     }
@@ -38,5 +34,15 @@ mod tests {
     fn safe_join_rejects_traversal() {
         assert!(safe_join(Path::new("data"), "ok/file").is_ok());
         assert!(safe_join(Path::new("data"), "../secret").is_err());
+    }
+
+    #[test]
+    fn safe_join_names_something_below_the_root() {
+        for not_below in ["", ".", "/rooted"] {
+            assert!(
+                safe_join(Path::new("data"), not_below).is_err(),
+                "{not_below:?} was accepted"
+            );
+        }
     }
 }
