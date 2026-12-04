@@ -10,9 +10,22 @@ function action(label, handler, style = "text-button") {
   return button;
 }
 
-export function chatGptAccounts(rpc, { compact = false, onConnected } = {}) {
+export function providerIcon(provider) {
+  const image = element("img", `provider-icon provider-${provider}`);
+  image.alt = "";
+  image.src = `/brand/providers/${provider}.svg`;
+  return image;
+}
+
+export function accountBadge(title, provider) {
+  const avatar = element("span", "account-initial provider-avatar", [...title][0] || "?");
+  avatar.setAttribute("aria-hidden", "true");
+  avatar.append(providerIcon(provider));
+  return avatar;
+}
+
+export function chatGptAccounts(rpc, { compact = false, onChanged, onConnected, authorize } = {}) {
   const panel = element("section", "chatgpt-accounts");
-  const lead = element("p", "panel-note", t(compact ? "chatgptIntroCompact" : "chatgptIntro"));
   const list = element("div", "chatgpt-registry");
   const status = element("p", "community-feedback");
   status.setAttribute("role", "status");
@@ -39,7 +52,11 @@ export function chatGptAccounts(rpc, { compact = false, onConnected } = {}) {
     list.inert = busy;
   };
 
-  const add = action("Continue with ChatGPT", () => void start(), "chatgpt-signin");
+  const add = action(t("accountContinueChatGPT"), () => {
+    if (authorize) authorize(() => void start());
+    else void start();
+  }, "chatgpt-signin account-method");
+  add.prepend(providerIcon("openai"));
   add.setAttribute("data-oai-siwc-button", "");
   function stopWaiting(message) {
     const id = attemptId;
@@ -61,13 +78,22 @@ export function chatGptAccounts(rpc, { compact = false, onConnected } = {}) {
       const item = element("article", "chatgpt-account");
       const identity = element("div", "chatgpt-identity");
       const title = row.email || row.name || "ChatGPT";
-      identity.append(element("strong", "", title),
+      const info = element("div", "account-text");
+      info.append(element("strong", "", title),
         element("small", "", [row.name && row.name !== title ? row.name : "", row.id.slice(-8),
-          t(row.active && row.connected ? "chatgptActive" : row.connected ? "chatgptSaved" : "chatgptSignedOut")]
+          t(row.active && row.connected ? "chatgptActive" : row.connected ? "chatgptSaved" : "chatgptSignedOut"),
+          row.connected && t(row.plan_usage ? "chatgptPlanModels" : "chatgptIdentityOnly")]
           .filter(Boolean).join(" · ")));
+      identity.append(accountBadge(title, "openai"), info);
       const options = element("div", "chatgpt-account-actions");
       if (!row.active || !row.connected) {
-        options.append(action(t("chatgptContinueAccount"), () => void start(row.id)));
+        options.append(row.connected
+          ? action(t("communitySwitchAccount"), () => void change("chatgpt.select", row.id))
+          : action(t("chatgptContinueAccount"), () => void start(row.id)));
+      }
+      if (row.active && row.plan_usage && !compact) {
+        options.append(action(t("chatgptRefreshCatalog"), () => void change("chatgpt.models", row.id)),
+          action(t("chatgptUsage"), () => void rpc("link.open", { url: "https://chatgpt.com/settings/usage" }).catch(error => update(error.message, true))));
       }
       if (row.signed_in && !compact) {
         options.append(action(t("chatgptSignOut"), () => void signOut(row.id)));
@@ -96,7 +122,8 @@ export function chatGptAccounts(rpc, { compact = false, onConnected } = {}) {
         if (!result.pending) {
           attemptId = undefined;
           render(result);
-          update("chatgptConnected");
+          update(result.catalog_error || "chatgptConnected", Boolean(result.catalog_error));
+          await onChanged?.(result);
           return;
         }
       }
@@ -121,6 +148,26 @@ export function chatGptAccounts(rpc, { compact = false, onConnected } = {}) {
     }
   }
 
+  async function change(method, id) {
+    if (busy) return;
+    busy = true;
+    update("loading");
+    try {
+      const result = await rpc(method, { account_id: id });
+      const snapshot = result.accounts ? result : await rpc("chatgpt.accounts");
+      render(snapshot);
+      await onChanged?.(snapshot);
+      update(result.catalog_error || "", Boolean(result.catalog_error));
+    } catch (error) {
+      await onChanged?.().catch(() => {});
+      update(error.message, true);
+    } finally {
+      busy = false;
+      add.disabled = false;
+      list.inert = false;
+    }
+  }
+
   async function signOut(id) {
     if (busy) return;
     busy = true;
@@ -128,6 +175,7 @@ export function chatGptAccounts(rpc, { compact = false, onConnected } = {}) {
     try {
       const result = await rpc("chatgpt.signOut", {account_id: id});
       render(result);
+      await onChanged?.(result);
       update(result.revocation_confirmed ? "chatgptSignedOut" : "chatgptRevocationUnconfirmed",
         !result.revocation_confirmed);
     } catch (error) {
@@ -140,13 +188,10 @@ export function chatGptAccounts(rpc, { compact = false, onConnected } = {}) {
   }
 
   controls.append(add, retry, cancel, reportBrowserError);
-  panel.append(lead, list, controls, status);
+  panel.append(controls, list, status);
   queueMicrotask(async () => {
     try {
       render(await rpc("chatgpt.accounts"));
-      if (isLive() && !busy && accounts.some(row => row.active && row.signed_in)) {
-        render(await rpc("chatgpt.restore"));
-      }
     } catch (error) {
       if (!busy && isLive()) {
         update(error.message, true);

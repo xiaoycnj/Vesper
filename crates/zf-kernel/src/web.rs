@@ -16,6 +16,21 @@ pub const BRAND_ICON: &[u8] = include_bytes!("../../../ui/brand/vesper.png");
 
 const ASSETS: &[(&str, &str, &str)] = &[
     (
+        "/brand/providers/openai.svg",
+        "image/svg+xml",
+        include_str!("../../../ui/brand/providers/openai.svg"),
+    ),
+    (
+        "/brand/providers/google.svg",
+        "image/svg+xml",
+        include_str!("../../../ui/brand/providers/google.svg"),
+    ),
+    (
+        "/brand/providers/zhufeng.svg",
+        "image/svg+xml",
+        include_str!("../../../ui/brand/providers/zhufeng.svg"),
+    ),
+    (
         "/chat-backdrop.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../ui/chat-backdrop.js"),

@@ -218,14 +218,26 @@ impl Kernel {
             None => providers.default_provider()?,
         };
         let account_scope = provider.account_scope();
+        if options
+            .provider_account_scope
+            .as_deref()
+            .is_some_and(|expected| Some(expected) != account_scope)
+        {
+            return Err(Error::PolicyDenied("providerAccountChanged".into()));
+        }
+        if account_scope.is_some() && options.provider_id.is_none() {
+            return Err(Error::PolicyDenied("chatgptSelectModel".into()));
+        }
+        options.provider_account_scope = account_scope.map(str::to_owned);
+        let community_account = provider.community_account_id();
         if let (Some(expected), Some(active)) =
-            (options.community_account_id.as_deref(), account_scope)
+            (options.community_account_id.as_deref(), community_account)
         {
             if expected != active {
                 return Err(Error::PolicyDenied("communityAccountChanged".into()));
             }
         }
-        options.community_account_id = account_scope.map(str::to_owned);
+        options.community_account_id = community_account.map(str::to_owned);
         options.provider_id = Some(provider.id().to_owned());
         let profile = config
             .studio
@@ -241,6 +253,22 @@ impl Kernel {
             return Err(Error::InvalidRequest("Unknown reasoning level".into()));
         }
         let profile = profile.cloned();
+        if account_scope.is_some() {
+            let model = options
+                .model
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .or_else(|| profile.as_ref().map(|entry| entry.model.as_str()));
+            if !profile.as_ref().is_some_and(|entry| {
+                entry
+                    .models
+                    .iter()
+                    .any(|item| Some(item.id.as_str()) == model)
+            }) {
+                return Err(Error::PolicyDenied("chatgptModelUnavailable".into()));
+            }
+            options.model = model.map(str::to_owned);
+        }
         if options.max_tokens.is_none() {
             if let Some(profile) = &profile {
                 let model = options.model.as_deref().unwrap_or(&profile.model);
@@ -550,19 +578,24 @@ impl Kernel {
             .list_runs(Some(&run.session_id), 20)?
             .into_iter()
             .filter(|previous| previous.id != run.id && previous.status == RunStatus::Completed)
-            .filter(|previous| {
-                let Some(account) = run.options.community_account_id.as_deref() else {
-                    return true;
-                };
-                match previous.options.community_account_id.as_deref() {
-                    Some(previous_account) => previous_account == account,
-                    None => previous
-                        .options
-                        .provider_id
-                        .as_deref()
-                        .is_some_and(|provider| provider != "zhufeng-community"),
-                }
-            })
+            .filter(
+                |previous| match run.options.provider_account_scope.as_deref() {
+                    Some(scope) => {
+                        previous.options.provider_account_scope.as_deref() == Some(scope)
+                    }
+                    None => match run.options.community_account_id.as_deref() {
+                        Some(account) => match previous.options.community_account_id.as_deref() {
+                            Some(previous_account) => previous_account == account,
+                            None => previous
+                                .options
+                                .provider_id
+                                .as_deref()
+                                .is_some_and(|provider| provider != "zhufeng-community"),
+                        },
+                        None => previous.options.provider_account_scope.is_none(),
+                    },
+                },
+            )
             .collect::<Vec<_>>()
             .into_iter()
             .rev()

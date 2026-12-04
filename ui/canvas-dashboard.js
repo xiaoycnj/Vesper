@@ -126,7 +126,7 @@ function createBridge({ rpc, state, runOptions, openSession, getLayout, repaint,
         const input = blocks.find(block => block.type === "text")?.text?.trim();
         if (!input || record.queue) return { ok: false };
         if (state.connection !== "online") throw new Error(t("offline"));
-        const options = { ...runOptions(), ...record.model, stream: true, canvas_interactions: true, assistant_rename: "request" };
+        const options = { ...runOptions(record.model), stream: true, canvas_interactions: true, assistant_rename: "request" };
         if (record.status.getSnapshot().running) {
           record.queue = { input, options };
           return { ok: true };
@@ -168,6 +168,7 @@ function createBridge({ rpc, state, runOptions, openSession, getLayout, repaint,
     const ids = [], members = [], byId = Object.create(null);
     for (const { session, has_messages } of snapshot.sessions) {
       if (session.metadata?.community_account_id && session.metadata.community_account_id !== state.communityAccountId) continue;
+      if (session.metadata?.provider_account_scope && session.metadata.provider_account_scope !== state.chatGptAccountScope) continue;
       const id = session.id;
       if (state.project == null || (state.membership[id] ?? session.metadata?.project_id ?? state.legacyProjects.get(id)) === state.project) members.push(id);
       const run = recent.get(id);

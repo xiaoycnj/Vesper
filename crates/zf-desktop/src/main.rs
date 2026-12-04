@@ -9,6 +9,8 @@ mod browser;
 #[cfg(windows)]
 mod chatgpt_oauth;
 #[cfg(windows)]
+mod chatgpt_provider;
+#[cfg(windows)]
 mod community;
 #[cfg(windows)]
 mod community_models;

@@ -80,6 +80,7 @@ const state = {
   dialogVersion: 0, nextId: 0, model: loadModel(), drafts: new Map(),
   desktopInfo: null, workspaceInfo: null, projects: readJson(projectsKey, []),
   communityAccountId: null,
+  chatGptAccountScope: null,
   communityLegacySelection: false,
   assistantProfile: { name: null, pending: false, revision: -1 }, nameSetup: false,
   membership: readJson(membershipKey, {}), project: null, navigation: [null], navIndex: 0,
@@ -135,7 +136,7 @@ function issue(error) {
     setConnection("offline");
   }
   const code = error.message?.replace(/^(?:policy denied|provider error): /, "");
-  const localized = code?.startsWith("community") || ["conversationWorkOnly", "externalLinkError"].includes(code);
+  const localized = /^(community|chatgpt|providerAccountChanged|providerSessionAccount)/.test(code ?? "") || ["conversationWorkOnly", "externalLinkError"].includes(code);
   showNotice((localized ? t(code) : error.message) || t("unfinished"), "error");
 }
 
@@ -159,7 +160,7 @@ async function connect(token, warm) {
     state.health = health;
     state.workspaceInfo = await rpc("workspace.info", {}, token).catch(() => null);
     if (attempt !== state.authVersion) return false;
-    if (state.model.provider && (!health.providers.some(p => p.id === state.model.provider) ||
+    if (state.model.provider && !state.model.provider.startsWith("chatgpt-") && (!health.providers.some(p => p.id === state.model.provider) ||
         (state.model.provider === "zhufeng-community" && state.model.name &&
         !state.workspaceInfo?.providers.find(p => p.id === state.model.provider)?.models.some(m => m.id === state.model.name)))) {
       state.model = {};
@@ -226,7 +227,8 @@ function storedSession() {
 
 function canSeeSession(session) {
   const owner = session.metadata?.community_account_id;
-  return !owner || owner === state.communityAccountId;
+  const scope = session.metadata?.provider_account_scope;
+  return (!owner || owner === state.communityAccountId) && (!scope || scope === state.chatGptAccountScope);
 }
 
 function renderSessions() {
@@ -840,14 +842,19 @@ function setSelectedSkills(values) {
   updateModel();
 }
 
-function runOptions() {
+function runOptions(override) {
   const community_account_id = desktop ? state.communityAccountId ?? "none" : undefined;
   const image_tools = desktop;
   const local_time_offset_minutes = desktop && getPref("messageLocalTime", true) ? -new Date().getTimezoneOffset() : undefined;
   const context = { skills: state.skills, stream: true, community_account_id, image_tools, local_time_offset_minutes };
+  if (override?.provider_id) {
+    const provider = state.health?.providers?.find(item => item.id === override.provider_id);
+    return { ...context, ...override, provider_account_scope: provider?.account_scope || undefined };
+  }
   if (state.model.auto) return { ...context, routing: "auto" };
   const provider = state.health?.providers?.find(item => item.id === state.model.provider);
-  return { ...context, provider_id: provider?.id, model: state.model.name || undefined,
+  return { ...context, provider_id: state.model.provider?.startsWith("chatgpt-") ? state.model.provider : provider?.id,
+    provider_account_scope: provider?.account_scope || undefined, model: state.model.name || undefined,
     reasoning: state.model.reasoning || undefined };
 }
 
@@ -855,6 +862,15 @@ async function sendMessage() {
   const input = ui.prompt.value.trim();
   if (!input || ui.send.disabled || state.runs.some(runActive)) return;
   const setup = state.nameSetup && state.assistantProfile.pending;
+  const chosen = availableProviders().find(item => item.id === state.model.provider);
+  if (state.model.provider?.startsWith("chatgpt-") && (!chosen || (state.model.name && !chosen.models.some(model => model.id === state.model.name)))) {
+    showNotice(t("chatgptModelUnavailable"), "error");
+    return;
+  }
+  if (!state.model.provider && !state.model.auto && state.health?.providers?.find(item => item.default)?.account_scope) {
+    showNotice(t("chatgptSelectModel"), "error");
+    return;
+  }
   if (setup && ([...input].length > 24 || !/[\p{L}\p{N}]/u.test(input) ||
       !/^[\p{L}\p{N} ·_.'’∞-]+$/u.test(input))) {
     showNotice(t("invalidAssistantName"), "error");
@@ -895,9 +911,11 @@ async function sendMessage() {
     }
     const run = await rpc("run.start", { session_id: sessionId, input, options });
     const sessionIndex = state.sessions.findIndex(session => session.id === sessionId);
-    if (sessionIndex >= 0 && run.options.community_account_id) {
+    if (sessionIndex >= 0 && (run.options.community_account_id || run.options.provider_account_scope)) {
       state.sessions[sessionIndex].metadata = {
-        ...state.sessions[sessionIndex].metadata, community_account_id: run.options.community_account_id,
+        ...state.sessions[sessionIndex].metadata,
+        community_account_id: run.options.community_account_id,
+        provider_account_scope: run.options.provider_account_scope,
       };
     }
     if (sessionIndex > 0) state.sessions.unshift(...state.sessions.splice(sessionIndex, 1));
@@ -1348,9 +1366,17 @@ async function confirmDelete(button) {
 }
 
 async function connectDesktop(warm) {
-  const current = await rpc("community.status");
+  const [current, chatgpt] = await Promise.all([
+    rpc("community.status"), rpc("chatgpt.accounts").catch(() => null),
+  ]);
   community.setSession(current);
   await updateAccountScope(current);
+  const nextScope = chatgpt?.accounts.find(row => row.active && row.connected)?.account_scope ?? null;
+  if (state.chatGptAccountScope && state.chatGptAccountScope !== nextScope) {
+    studio.hide();
+    await selectSession(null, false, false, false);
+  }
+  state.chatGptAccountScope = nextScope;
   state.desktopInfo = await rpc("desktop.status");
   if (state.desktopInfo.ready) await connect("", warm);
   else {
@@ -1443,8 +1469,18 @@ const modelPicker=createAstraComposer({
       updateModel();
       return {models:result.models.map(model=>model.id)};
     }
+    const plan = state.health?.providers.find(row => row.id === provider && row.account_scope);
+    if (plan) {
+      try {
+        const result = await rpc("chatgpt.models", { account_id: plan.account_scope.slice("chatgpt:".length) });
+        return { models: result.models.map(model => model.slug) };
+      } finally {
+        await connectDesktop();
+      }
+    }
     return {models:await rpc("studio.modelList",provider)};
   },
+  openPlanUsage:()=>rpc("link.open", {url:"https://chatgpt.com/settings/usage"}),
   onChange(selection) {
     state.model=selection;
     saveStorage(localStorage,modelKey,JSON.stringify(state.model));
@@ -1627,7 +1663,8 @@ function chooseConversationMode() {
 
 const community = createCommunity({ rpc, openDialog, dialog: ui.dialog, updateLocale, showStatus,
   onboardAssistant: async name => applyAssistantProfile(await rpc("assistant.onboard", { name })),
-  openSettings: () => panels.settings("general"),
+  openSettings: section => panels.settings(section || "general"),
+  chatGptChanged: () => document.querySelector("#onboarding").hidden ? connectDesktop() : Promise.resolve(),
   openPersonalization: () => panels.customizations("assistantPersonalization"),
   accountChanged: async (active, cause) => {
     if (cause === "identity" || cause === "profile") {
@@ -1674,6 +1711,7 @@ const panels = createPanels({
   rpc, state, desktop, ui, openDialog, field, formButtons, updateLocale, updateModel,
   showConnection, showModel: () => desktop ? panels.settings("models") : showModel(), showTools, viewJobSession,
   showCommunity: () => community.manageAccounts(),
+  accountSettings: () => community.accountSettings(),
   showWorkspace: () => {void projectViews.workspace(); featureGuide("workspaceSettings");},
   showCanvasSettings: () => studio.showCanvasSettings().catch(error => openDialog(t("canvasDashboardSettings"), element("p", "", error.message))),
   featureGuide, showRelease, assistantNameEditor,
@@ -1878,8 +1916,8 @@ if (desktop) {
       await rpc("desktop.reset.finish").catch(console.error);
     }
     boot.hidden = true;
-    void rpc("chatgpt.restore").catch(() => {});
-    void community.firstRun(warm => {
+    void community.firstRun(async warm => {
+      if (!warm) await rpc("chatgpt.restore").catch(() => {});
       void refreshAssistantProfile().catch(() => {});
       connectDesktop(warm).catch(issue).finally(() => showRelease());
       ui.prompt.focus();

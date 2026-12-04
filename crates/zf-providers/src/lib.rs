@@ -8,6 +8,7 @@ mod sse;
 pub use anthropic::AnthropicProvider;
 pub use openai::{chat_body, parse_chat, parse_chat_stream, OpenAiProvider};
 pub use registry::{ProviderInfo, ProviderRegistry};
+pub use responses::{parse_responses_stream_with_error, responses_body};
 pub use sse::{CompletionBody, STREAM_ACCEPT};
 
 use async_trait::async_trait;
@@ -24,6 +25,9 @@ pub type StreamSink<'a> = dyn FnMut(StreamDelta<'_>) + Send + 'a;
 pub trait Provider: Send + Sync {
     fn id(&self) -> &str;
     fn kind(&self) -> ProviderKind;
+    fn community_account_id(&self) -> Option<&str> {
+        None
+    }
     fn account_scope(&self) -> Option<&str> {
         None
     }

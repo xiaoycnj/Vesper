@@ -83,6 +83,8 @@ pub struct RunOptions {
     pub provider_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub community_account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_account_scope: Option<String>,
     pub model: Option<String>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,

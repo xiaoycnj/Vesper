@@ -90,6 +90,9 @@ pub(crate) fn route(config: &Config, input: &str) -> Result<(String, String)> {
     let mut configured = Vec::new();
     let mut ranked = Vec::new();
     for provider in &config.providers {
+        if provider.id.starts_with("chatgpt-") {
+            continue;
+        }
         let profile = config
             .studio
             .profiles

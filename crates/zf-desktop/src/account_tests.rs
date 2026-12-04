@@ -99,7 +99,9 @@ async fn community_coding_uses_account_models_and_approval() {
         kernel: Mutex::new(None),
         keys: Mutex::default(),
         community: Mutex::new(account),
-        chatgpt: Mutex::new(crate::chatgpt_oauth::ChatGptAuth::new(base).unwrap()),
+        chatgpt: Arc::new(Mutex::new(
+            crate::chatgpt_oauth::ChatGptAuth::new(base).unwrap(),
+        )),
         break_reminder: BreakReminder::default(),
         activity: None,
         reset_requested: AtomicBool::new(false),

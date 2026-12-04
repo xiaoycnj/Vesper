@@ -4,7 +4,7 @@ use zf_core::{
     ToolDefinition, Usage,
 };
 
-pub fn body(request: &CompletionRequest, model: &str, max_tokens: Option<u32>) -> Value {
+pub fn responses_body(request: &CompletionRequest, model: &str, max_tokens: Option<u32>) -> Value {
     let mut input = Vec::new();
     for message in &request.messages {
         if let Some(items) = message.provider_state["responses"].as_array() {
@@ -60,21 +60,34 @@ pub fn body(request: &CompletionRequest, model: &str, max_tokens: Option<u32>) -
     body
 }
 
-pub fn parse(text: &str, tools: &[ToolDefinition]) -> Result<CompletionResponse> {
+pub fn parse_responses(text: &str, tools: &[ToolDefinition]) -> Result<CompletionResponse> {
     finish(&serde_json::from_str(text)?, tools)
 }
 
-pub(crate) async fn stream(
+pub async fn parse_responses_stream(
     body: crate::CompletionBody,
     tools: &[ToolDefinition],
     on_text: &mut crate::StreamSink<'_>,
+) -> Result<CompletionResponse> {
+    parse_responses_stream_with_error(body, tools, on_text, |event| {
+        crate::sse::provider_error("Responses API", event)
+    })
+    .await
+}
+
+pub async fn parse_responses_stream_with_error(
+    body: crate::CompletionBody,
+    tools: &[ToolDefinition],
+    on_text: &mut crate::StreamSink<'_>,
+    upstream_error: impl Fn(&Value) -> Error + Sync,
 ) -> Result<CompletionResponse> {
     let mut result = None;
     crate::sse::read(body, "Responses API stream failed", |kind, data| {
         if data.is_empty() {
             return Ok(false);
         }
-        let event: Value = serde_json::from_str(data)?;
+        let event: Value = serde_json::from_str(data)
+            .map_err(|_| Error::Provider("Invalid Responses API event".into()))?;
         match event["type"].as_str().unwrap_or(kind) {
             "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(text) = event["delta"].as_str() {
@@ -89,13 +102,8 @@ pub(crate) async fn stream(
                 return Ok(true);
             }
             "response.incomplete" => return Err(incomplete(&event["response"])),
-            "error" => return Err(crate::sse::provider_error("Responses API", &event)),
-            "response.failed" => {
-                return Err(crate::sse::provider_error(
-                    "Responses API",
-                    &event["response"],
-                ));
-            }
+            "error" => return Err(upstream_error(&event)),
+            "response.failed" => return Err(upstream_error(&event["response"])),
             _ => {}
         }
         Ok(false)
@@ -179,6 +187,7 @@ fn finish(result: &Value, tools: &[ToolDefinition]) -> Result<CompletionResponse
 fn incomplete(response: &Value) -> Error {
     let reason = response["incomplete_details"]["reason"]
         .as_str()
+        .filter(|reason| matches!(*reason, "max_output_tokens" | "content_filter"))
         .unwrap_or("unknown");
     Error::Provider(format!(
         "Responses API response incomplete: {}",
@@ -192,13 +201,13 @@ mod tests {
 
     #[test]
     fn responses_maps_function_ids_and_results() {
-        let response = parse(r#"{"output":[{"type":"function_call","call_id":"call_1","name":"fs_read","arguments":"{\"path\":\"x\"}"}]}"#, &[]).unwrap();
+        let response = parse_responses(r#"{"output":[{"type":"function_call","call_id":"call_1","name":"fs_read","arguments":"{\"path\":\"x\"}"}]}"#, &[]).unwrap();
         assert_eq!(response.message.tool_calls[0].id, "call_1");
         let request = CompletionRequest {
             messages: vec![response.message, Message::tool("call_1", "data")],
             ..Default::default()
         };
-        let body = body(&request, "test", Some(123));
+        let body = responses_body(&request, "test", Some(123));
         assert_eq!(body["input"][1]["call_id"], "call_1");
         assert_eq!(body["input"][1]["output"], "data");
         assert_eq!(body["max_output_tokens"], 123);
@@ -206,7 +215,7 @@ mod tests {
 
     #[test]
     fn encrypted_reasoning_is_replayed_with_the_tool_call_in_memory() {
-        let parsed=parse(r#"{"output":[{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"opaque"},{"type":"function_call","call_id":"call_1","name":"fs_read","arguments":"{}"}]}"#,&[]).unwrap();
+        let parsed=parse_responses(r#"{"output":[{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"opaque"},{"type":"function_call","call_id":"call_1","name":"fs_read","arguments":"{}"}]}"#,&[]).unwrap();
         assert!(!serde_json::to_string(&parsed.message)
             .unwrap()
             .contains("opaque"));
@@ -214,7 +223,7 @@ mod tests {
             messages: vec![parsed.message, Message::tool("call_1", "fixture")],
             ..Default::default()
         };
-        let body = body(&request, "fixture", None);
+        let body = responses_body(&request, "fixture", None);
         assert_eq!(body["input"][0]["encrypted_content"], "opaque");
         assert_eq!(body["input"][1]["call_id"], "call_1");
         assert_eq!(body["input"][2]["type"], "function_call_output");

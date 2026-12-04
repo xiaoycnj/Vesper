@@ -1,6 +1,5 @@
 import { element, icon } from "./content.js";
 import { currentLocaleChoice, localeName, setLocale, t } from "./i18n.js";
-import { chatGptAccounts } from "./chatgpt-login.js";
 
 const prefPrefix = "zf.workbench.pref.";
 const systemDark = matchMedia("(prefers-color-scheme: dark)");
@@ -172,6 +171,10 @@ export function createPanels(api) {
       const shown = matches(settingsTab) ? settingsTab : keys.find(matches);
       if (!shown) { main.replaceChildren(element("p", "", t("settingsEmpty"))); return; }
       if (shown === "about") { renderAbout(main); return; }
+      if (shown === "chatgptAccounts") {
+        main.replaceChildren(element("h3", "", t(shown)), api.accountSettings());
+        return;
+      }
       if (shown === "studioSkills" || shown === "plugins") {
         const content = element("div");
         main.replaceChildren(element("h3", "", t(shown)), content);
@@ -337,8 +340,6 @@ export function createPanels(api) {
           row("location", state.workspaceInfo?.workspace ?? state.desktopInfo?.workspace ?? "—"),
           ...(api.desktop ? [row("configFile", state.desktopInfo?.config_path ?? "—")] : []),
         ];
-      case "chatgptAccounts":
-        return [chatGptAccounts(rpc)];
       case "workspaceSettings":
         return [row("workspaceRoot", state.desktopInfo?.workspace ?? "—"), row("workspaceSettings",button(t("workspaceEdit"), api.showWorkspace), "workspaceRestart")];
       case "appearance":

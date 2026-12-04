@@ -121,7 +121,7 @@ impl OpenAiProvider {
             self.kind
         };
         let mut body = if protocol == ProviderKind::Responses {
-            crate::responses::body(&request, model, max_tokens)
+            crate::responses::responses_body(&request, model, max_tokens)
         } else {
             chat_body(
                 &request,
@@ -180,7 +180,8 @@ impl OpenAiProvider {
         let on_text = on_text.unwrap_or(&mut ignore);
         let mut completion = if status.is_success() && body.is_stream() {
             if protocol == ProviderKind::Responses {
-                return crate::responses::stream(body, &request.tools, on_text).await;
+                return crate::responses::parse_responses_stream(body, &request.tools, on_text)
+                    .await;
             }
             parse_chat_stream(&self.id, body, on_text, &network_error, |_| None).await?
         } else {
@@ -194,7 +195,7 @@ impl OpenAiProvider {
                 )));
             }
             if protocol == ProviderKind::Responses {
-                return crate::responses::parse(&text, &request.tools);
+                return crate::responses::parse_responses(&text, &request.tools);
             }
             parse_chat(&self.id, &text)?
         };

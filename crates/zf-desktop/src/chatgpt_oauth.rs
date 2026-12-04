@@ -10,7 +10,7 @@ use std::{
 use axum::{
     extract::State,
     http::{header, HeaderMap, StatusCode, Uri},
-    response::IntoResponse,
+    response::{Html, IntoResponse},
     routing::get,
     Router,
 };
@@ -30,7 +30,7 @@ use crate::community_oauth::open_browser;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const ISSUER: &str = "https://auth.openai.com";
-const RESOURCE: &str = "https://api.openai.com/v1";
+pub(crate) const RESOURCE: &str = "https://api.openai.com/v1";
 // Scope set required by OpenAI's open-source dynamic registration example.
 const SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
@@ -44,8 +44,18 @@ pub(crate) struct ChatGptAuth {
     client: Client,
     issuer: String,
     data: PathBuf,
+    #[cfg(test)]
+    pub(crate) test_api_base: Option<String>,
     pending: Option<Attempt>,
     retry: Option<Registration>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ChatGptProviderAccount {
+    pub id: String,
+    pub provider_id: String,
+    pub account_scope: String,
+    pub models: Vec<ChatGptModel>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -62,6 +72,26 @@ struct Account {
     name: Option<String>,
     email: Option<String>,
     tokens: Option<Tokens>,
+    #[serde(default)]
+    models: Vec<ChatGptModel>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ChatGptModel {
+    pub slug: String,
+    pub display_name: String,
+}
+
+#[derive(Deserialize)]
+struct ModelCatalogResponse {
+    models: Vec<ModelCatalogEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelCatalogEntry {
+    slug: String,
+    display_name: String,
+    visibility: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -176,6 +206,8 @@ impl ChatGptAuth {
                 .build()?,
             issuer: ISSUER.into(),
             data: data.into(),
+            #[cfg(test)]
+            test_api_base: None,
             pending: None,
             retry: None,
         })
@@ -191,11 +223,34 @@ impl ChatGptAuth {
         let attempt_id = params["attempt_id"].as_str();
         match method {
             "chatgpt.accounts" => Ok(self.read_vault()?.public()),
+            "chatgpt.select" => {
+                let id = account_id.ok_or("chatgptAccountMissing")?;
+                let mut vault = self.read_vault()?;
+                let account = vault.account(id)?;
+                if account.tokens.is_none() {
+                    return Err("chatgptReauthenticate");
+                }
+                vault.active = Some(id.into());
+                self.save(&vault)?;
+                self.sync_active_catalog().await
+            }
+            "chatgpt.models" => {
+                let id = account_id.ok_or("chatgptAccountMissing")?;
+                let models = self.refresh_models(id).await?;
+                Ok(json!({"account_id":id,"models":models}))
+            }
             "chatgpt.start" => {
                 self.begin(account_id, params["retry"] == true, open_browser)
                     .await
             }
-            "chatgpt.poll" => self.poll(attempt_id).await,
+            "chatgpt.poll" => {
+                let result = self.poll(attempt_id).await?;
+                if result["pending"] == true {
+                    Ok(result)
+                } else {
+                    self.sync_active_catalog().await
+                }
+            }
             "chatgpt.cancel" => {
                 if self
                     .pending
@@ -206,7 +261,7 @@ impl ChatGptAuth {
                 }
                 Ok(json!({"cancelled":true}))
             }
-            "chatgpt.restore" => self.refresh().await,
+            "chatgpt.restore" => self.sync_active_catalog().await,
             "chatgpt.signOut" => {
                 self.sign_out(account_id.ok_or("chatgptAccountMissing")?)
                     .await
@@ -231,6 +286,159 @@ impl ChatGptAuth {
 
     fn save(&self, vault: &Vault) -> Result<()> {
         protected_write(&self.data.join(VAULT_FILE), vault).map_err(|_| "chatgptStore")
+    }
+
+    pub(crate) fn api_endpoint(&self, path: &str) -> Url {
+        let base = RESOURCE;
+        #[cfg(test)]
+        let base = self.test_api_base.as_deref().unwrap_or(base);
+        Url::parse(&format!("{base}/{path}")).expect("fixed ChatGPT API endpoint")
+    }
+
+    pub(crate) fn accounts_for_provider(&self) -> Result<Vec<ChatGptProviderAccount>> {
+        let vault = self.read_vault()?;
+        Ok(vault
+            .accounts
+            .iter()
+            .filter(|account| vault.active.as_deref() == Some(&account.id))
+            .filter_map(|account| {
+                let tokens = account.tokens.as_ref()?;
+                if tokens.expires_at <= Utc::now().timestamp()
+                    || !tokens.plan_usage()
+                    || tokens.access_token.is_none()
+                    || account.models.is_empty()
+                {
+                    return None;
+                }
+                let suffix = Uuid::parse_str(&account.id).ok()?.simple().to_string();
+                Some(ChatGptProviderAccount {
+                    id: account.id.clone(),
+                    provider_id: format!("chatgpt-{suffix}"),
+                    account_scope: format!("chatgpt:{}", account.id),
+                    models: account.models.clone(),
+                })
+            })
+            .collect())
+    }
+
+    async fn sync_active_catalog(&mut self) -> Result<Value> {
+        let vault = self.read_vault()?;
+        let error = if let Some(id) = vault.active.as_deref() {
+            if vault
+                .account(id)?
+                .tokens
+                .as_ref()
+                .is_some_and(Tokens::plan_usage)
+            {
+                self.refresh_models(id).await.err()
+            } else {
+                self.refresh().await.err()
+            }
+        } else {
+            None
+        };
+        let mut public = self.read_vault()?.public();
+        if let Some(error) = error {
+            public["catalog_error"] = json!(error);
+        }
+        Ok(public)
+    }
+
+    pub(crate) async fn access_token_for(&mut self, id: &str) -> Result<String> {
+        if self.read_vault()?.active.as_deref() != Some(id) {
+            return Err("providerAccountChanged");
+        }
+        self.refresh_account(Some(id)).await?;
+        let vault = self.read_vault()?;
+        let account = vault.account(id)?;
+        let tokens = account.tokens.as_ref().ok_or("chatgptReauthenticate")?;
+        if tokens.expires_at <= Utc::now().timestamp() || !tokens.plan_usage() {
+            return Err("chatgptPlanUsageUnavailable");
+        }
+        tokens
+            .access_token
+            .clone()
+            .ok_or("chatgptPlanUsageUnavailable")
+    }
+
+    pub(crate) async fn authorization_for_model(
+        &mut self,
+        id: &str,
+        model: &str,
+    ) -> Result<(Url, String)> {
+        let token = self.access_token_for(id).await?;
+        if !self
+            .read_vault()?
+            .account(id)?
+            .models
+            .iter()
+            .any(|item| item.slug == model)
+        {
+            return Err("chatgptModelUnavailable");
+        }
+        Ok((self.api_endpoint("responses"), token))
+    }
+
+    pub(crate) async fn refresh_models(&mut self, id: &str) -> Result<Vec<ChatGptModel>> {
+        let token = self.access_token_for(id).await?;
+        let response = self
+            .client
+            .get(self.api_endpoint("models"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| "chatgptCatalogNetwork")?;
+        if response.status() != StatusCode::OK {
+            if matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) {
+                let mut vault = self.read_vault()?;
+                if let Some(account) = vault.accounts.iter_mut().find(|account| account.id == id) {
+                    account.models.clear();
+                }
+                self.save(&vault)?;
+            }
+            return Err("chatgptCatalogUnavailable");
+        }
+        let catalog: ModelCatalogResponse = read_json(response)
+            .await
+            .map_err(|_| "chatgptCatalogProtocol")?;
+        let mut models = Vec::new();
+        for entry in catalog
+            .models
+            .into_iter()
+            .filter(|entry| entry.visibility == "list")
+        {
+            if !valid_model_slug(&entry.slug)
+                || !friendly(&entry.display_name)
+                || models
+                    .iter()
+                    .any(|model: &ChatGptModel| model.slug == entry.slug)
+            {
+                continue;
+            }
+            models.push(ChatGptModel {
+                slug: entry.slug,
+                display_name: entry.display_name.chars().take(120).collect(),
+            });
+            if models.len() >= 500 {
+                break;
+            }
+        }
+        let mut vault = self.read_vault()?;
+        let account = vault
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == id)
+            .ok_or("chatgptAccountMissing")?;
+        let tokens = account.tokens.as_ref().ok_or("chatgptReauthenticate")?;
+        if !tokens.plan_usage() {
+            return Err("chatgptPlanUsageUnavailable");
+        }
+        account.models.clone_from(&models);
+        self.save(&vault)?;
+        Ok(models)
     }
 
     fn host_id(&self) -> Result<String> {
@@ -316,6 +524,18 @@ impl ChatGptAuth {
         let (sender, result) = oneshot::channel();
         let router = Router::new()
             .route(CALLBACK, get(receive))
+            .route(
+                "/vesper.png",
+                get(|| async {
+                    (
+                        [
+                            (header::CONTENT_TYPE, "image/png"),
+                            (header::CACHE_CONTROL, "no-store"),
+                        ],
+                        zf_kernel::web::BRAND_ICON,
+                    )
+                }),
+            )
             .with_state(Arc::new(Callback {
                 state,
                 host,
@@ -426,6 +646,7 @@ impl ChatGptAuth {
             name: identity.name.filter(|value| friendly(value)),
             email: identity.email.filter(|value| friendly(value)),
             tokens: Some(tokens),
+            models: Vec::new(),
         };
         vault.active = Some(account.id.clone());
         if let Some(index) = existing {
@@ -494,11 +715,16 @@ impl ChatGptAuth {
     }
 
     async fn refresh(&self) -> Result<Value> {
+        self.refresh_account(None).await
+    }
+
+    async fn refresh_account(&self, requested: Option<&str>) -> Result<Value> {
         let mut vault = self.read_vault()?;
-        let Some(account) = vault
-            .active
-            .clone()
-            .and_then(|id| vault.accounts.iter_mut().find(|row| row.id == id))
+        let selected = requested
+            .map(str::to_owned)
+            .or_else(|| vault.active.clone());
+        let Some(account) =
+            selected.and_then(|id| vault.accounts.iter_mut().find(|row| row.id == id))
         else {
             return Ok(vault.public());
         };
@@ -522,7 +748,9 @@ impl ChatGptAuth {
         let response = match response {
             Err("invalid_grant" | "chatgptReauthenticate") => {
                 account.tokens = None;
-                vault.active = None;
+                if vault.active.as_deref() == Some(&account.id) {
+                    vault.active = None;
+                }
                 self.save(&vault)?;
                 return Err("chatgptReauthenticate");
             }
@@ -556,6 +784,7 @@ impl ChatGptAuth {
             None => true,
         };
         row.tokens = None;
+        row.models.clear();
         if vault.active.as_deref() == Some(id) {
             vault.active = None;
         }
@@ -627,11 +856,25 @@ impl Vault {
     fn public(&self) -> Value {
         let now = Utc::now().timestamp();
         let accounts: Vec<_> = self.accounts.iter().map(|row| {
-            let connected = row.tokens.as_ref().is_some_and(|tokens| tokens.expires_at > now);
+            let tokens = row.tokens.as_ref();
+            let connected = tokens.is_some_and(|tokens| tokens.expires_at > now);
+            let plan_usage = tokens.is_some_and(Tokens::plan_usage);
+            let suffix = Uuid::parse_str(&row.id).map(|id| id.simple().to_string()).unwrap_or_default();
             json!({"id":row.id,"name":row.name,"email":row.email,"connected":connected,
-                "active":self.active.as_deref() == Some(row.id.as_str()),"signed_in":row.tokens.is_some()})
+                "active":self.active.as_deref() == Some(row.id.as_str()),"signed_in":row.tokens.is_some(),
+                "provider":"chatgpt","provider_id":format!("chatgpt-{suffix}"),
+                "account_scope":format!("chatgpt:{}",row.id),"plan_usage":plan_usage,
+                "model_count":row.models.len()})
         }).collect();
-        json!({"accounts":accounts})
+        json!({"accounts":accounts,"active_id":self.active})
+    }
+}
+
+impl Tokens {
+    fn plan_usage(&self) -> bool {
+        ["resource.invoke", "chatgpt.tokens.use.direct"]
+            .iter()
+            .all(|required| self.scopes.iter().any(|scope| scope == required))
     }
 }
 
@@ -721,6 +964,14 @@ fn valid_client_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
 }
 
+fn valid_model_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 200
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
+}
+
 fn friendly(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
 }
@@ -787,9 +1038,9 @@ async fn receive(
         [
             (header::CACHE_CONTROL, "no-store"),
             (header::REFERRER_POLICY, "no-referrer"),
-            (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"),
         ],
-        body,
+        Html(format!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vesper</title><link rel="icon" href="/vesper.png"><style>:root{{color-scheme:light dark;font:16px system-ui}}main{{max-width:32rem;margin:14vh auto;padding:1.5rem;text-align:center}}img{{width:64px;height:64px}}</style><main><img src="/vesper.png" alt=""><h1>Vesper</h1><p>{body}</p></main></html>"#)),
     )
 }
 
@@ -879,6 +1130,161 @@ mod tests {
         signature::{RsaKeyPair, RSA_PKCS1_SHA256},
     };
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn plan_catalog_and_stream_are_bound_to_the_active_account() {
+        use crate::chatgpt_provider::ChatGptProvider;
+        use zf_providers::{Provider, StreamDelta};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new()
+                .route("/v1/models", get(|headers: HeaderMap| async move {
+                    let slug = match headers[header::AUTHORIZATION].to_str().unwrap() {
+                        "Bearer test-a" => "fixture-a",
+                        "Bearer test-b" => "fixture-b",
+                        _ => panic!("unexpected account credential"),
+                    };
+                    Json(json!({"models":[
+                        {"slug":slug,"display_name":"Z first","visibility":"list"},
+                        {"slug":"hidden","display_name":"Hidden","visibility":"hidden"},
+                        {"slug":"fixture-shared","display_name":"A second","visibility":"list"},
+                        {"slug":slug,"display_name":"Duplicate","visibility":"list"}
+                    ]}))
+                }))
+                .route("/v1/responses", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(headers[header::AUTHORIZATION], "Bearer test-a");
+                    assert_eq!(body["stream"], true);
+                    assert_eq!(body["store"], false);
+                    let sse = match body["model"].as_str() {
+                        Some("fixture-a") => concat!(
+                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"Hello\"}]}]}}\n\n"
+                        ),
+                        Some("fixture-shared") => "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"fixture-private\"}}}\n\n",
+                        _ => panic!("unlisted model was sent"),
+                    };
+                    ([(header::CONTENT_TYPE, "text/event-stream"), (header::HeaderName::from_static("x-request-id"), "req_test")], sse)
+                })))
+                .await.unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut auth = ChatGptAuth::new(dir.path()).unwrap();
+        auth.test_api_base = Some(base);
+        let account = |name: &str, plan| Account {
+            id: Uuid::new_v4().to_string(),
+            client_id: format!("fixture-{name}"),
+            subject: name.into(),
+            name: None,
+            email: None,
+            models: vec![],
+            tokens: Some(Tokens {
+                id_token: "fixture-identity".into(),
+                access_token: Some(format!("test-{name}")),
+                refresh_token: None,
+                scopes: if plan {
+                    SCOPES
+                } else {
+                    "openid chatgpt.tokens.use.direct"
+                }
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+                expires_at: Utc::now().timestamp() + 3600,
+                refresh_at: None,
+            }),
+        };
+        let a = account("a", true);
+        let b = account("b", true);
+        let identity = account("identity", false);
+        let (a_id, b_id, identity_id) = (a.id.clone(), b.id.clone(), identity.id.clone());
+        auth.save(&Vault {
+            active: Some(a_id.clone()),
+            accounts: vec![a, b, identity],
+        })
+        .unwrap();
+        let snapshot = auth.dispatch("chatgpt.restore", Value::Null).await.unwrap();
+        assert!(!snapshot.to_string().contains("test-a"));
+        let mut rows = auth.accounts_for_provider().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = rows.pop().unwrap();
+        assert_eq!(
+            row.models
+                .iter()
+                .map(|model| model.slug.as_str())
+                .collect::<Vec<_>>(),
+            ["fixture-a", "fixture-shared"]
+        );
+        let auth = Arc::new(tokio::sync::Mutex::new(auth));
+        let provider =
+            ChatGptProvider::new(row.provider_id, row.id, row.account_scope, auth.clone()).unwrap();
+        let request = |model: &str| zf_core::CompletionRequest {
+            model: model.into(),
+            ..Default::default()
+        };
+        let mut text = String::new();
+        let response = provider
+            .complete_streaming(request("fixture-a"), &mut |event| {
+                if let StreamDelta::Text(delta) = event {
+                    text.push_str(delta);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(text, "Hello");
+        assert_eq!(response.message.content, text);
+        let error = provider
+            .complete(request("fixture-shared"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("subscription_sharing_usage_limit_exceeded")
+                && error.contains("req_test")
+        );
+        assert!(!error.contains("fixture-private"));
+        assert!(provider
+            .complete(request("hidden"))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("chatgptModelUnavailable"));
+
+        let mut guard = auth.lock().await;
+        guard
+            .dispatch("chatgpt.select", json!({"account_id":b_id}))
+            .await
+            .unwrap();
+        let rows = guard.accounts_for_provider().unwrap();
+        assert_eq!(rows[0].models[0].slug, "fixture-b");
+        drop(guard);
+        assert!(provider
+            .complete(request("fixture-shared"))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("providerAccountChanged"));
+        let mut guard = auth.lock().await;
+        let result = guard
+            .dispatch("chatgpt.select", json!({"account_id":identity_id}))
+            .await
+            .unwrap();
+        assert_eq!(result["accounts"][2]["plan_usage"], false);
+        assert!(guard.accounts_for_provider().unwrap().is_empty());
+        guard
+            .dispatch("chatgpt.signOut", json!({"account_id":b_id}))
+            .await
+            .unwrap();
+        assert!(guard
+            .read_vault()
+            .unwrap()
+            .account(&b_id)
+            .unwrap()
+            .models
+            .is_empty());
+        server.abort();
+    }
 
     #[derive(Deserialize)]
     struct FixtureKey {

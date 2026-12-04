@@ -382,6 +382,32 @@ impl Storage {
         };
         let mut connection = self.lock();
         let transaction = connection.transaction().map_err(storage_error)?;
+        let (existing_scope, existing_community): (Option<String>, Option<String>) = transaction
+            .query_row(
+                "SELECT json_extract(metadata, '$.provider_account_scope'),
+                        json_extract(metadata, '$.community_account_id')
+                 FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_error)?
+            .unwrap_or_default();
+        if existing_community.is_some() && run.options.provider_account_scope.is_some() {
+            return Err(Error::PolicyDenied("providerSessionAccount".into()));
+        }
+        match (
+            existing_scope.as_deref(),
+            run.options.provider_account_scope.as_deref(),
+        ) {
+            (Some(existing), Some(requested)) if existing != requested => {
+                return Err(Error::PolicyDenied("providerSessionAccount".into()));
+            }
+            (Some(_), None) => {
+                return Err(Error::PolicyDenied("providerSessionAccount".into()));
+            }
+            _ => {}
+        }
         if let Some(account) = run.options.community_account_id.as_deref() {
             let changed = transaction
                 .execute(
@@ -395,6 +421,21 @@ impl Storage {
                 .map_err(storage_error)?;
             if changed == 0 {
                 return Err(Error::PolicyDenied("communitySessionAccount".into()));
+            }
+        }
+        if let Some(scope) = run.options.provider_account_scope.as_deref() {
+            let changed = transaction
+                .execute(
+                    "UPDATE sessions SET metadata = json_set(
+                     CASE WHEN json_type(metadata) = 'object' THEN metadata ELSE '{}' END,
+                     '$.provider_account_scope', ?2)
+                 WHERE id = ?1 AND (json_extract(metadata, '$.provider_account_scope') IS NULL
+                     OR json_extract(metadata, '$.provider_account_scope') = ?2)",
+                    params![session_id, scope],
+                )
+                .map_err(storage_error)?;
+            if changed == 0 {
+                return Err(Error::PolicyDenied("providerSessionAccount".into()));
             }
         }
         transaction
@@ -883,6 +924,33 @@ mod tests {
             .unwrap_err();
         assert!(matches!(refused, Error::PolicyDenied(_)));
         assert_eq!(storage.list_runs(Some(&session.id), 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_plan_session_cannot_switch_accounts_or_fall_back_to_an_api_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("kernel.db")).unwrap();
+        let session = storage
+            .create_session("Plan chat".into(), serde_json::json!({}))
+            .unwrap();
+        let start = |scope: Option<&str>| {
+            storage.create_run(
+                &session.id,
+                "message".into(),
+                RunOptions {
+                    provider_account_scope: scope.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+        };
+        start(Some("chatgpt:a")).unwrap();
+        assert!(matches!(
+            start(Some("chatgpt:b")),
+            Err(Error::PolicyDenied(_))
+        ));
+        assert!(matches!(start(None), Err(Error::PolicyDenied(_))));
+        start(Some("chatgpt:a")).unwrap();
+        assert_eq!(storage.list_runs(Some(&session.id), 10).unwrap().len(), 2);
     }
 
     #[test]

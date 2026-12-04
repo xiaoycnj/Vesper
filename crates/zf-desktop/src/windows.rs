@@ -166,14 +166,16 @@ fn open(args: Args) -> Result<()> {
     let studio = Studio::new(config_path.clone(), &config.storage.data_dir);
     let mut event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
-    let chatgpt = crate::chatgpt_oauth::ChatGptAuth::new(&config.storage.data_dir)?;
+    let chatgpt = Arc::new(tokio::sync::Mutex::new(
+        crate::chatgpt_oauth::ChatGptAuth::new(&config.storage.data_dir)?,
+    ));
     let service = Arc::new(DesktopRpc {
         config,
         config_path,
         kernel: Mutex::new(None),
         keys: Mutex::default(),
         community: Mutex::new(community),
-        chatgpt: Mutex::new(chatgpt),
+        chatgpt,
         studio,
         break_reminder: BreakReminder::default(),
         activity,
@@ -398,7 +400,7 @@ struct DesktopRpc {
     kernel: Mutex<Option<RpcService>>,
     keys: Mutex<BTreeMap<String, SecretString>>,
     community: Mutex<Community>,
-    chatgpt: Mutex<crate::chatgpt_oauth::ChatGptAuth>,
+    chatgpt: Arc<tokio::sync::Mutex<crate::chatgpt_oauth::ChatGptAuth>>,
     studio: Arc<Studio>,
     break_reminder: BreakReminder,
     activity: Option<crate::activity::ActivityReporter>,
@@ -539,13 +541,26 @@ impl DesktopRpc {
             return json!({"jsonrpc":"2.0","id":id,"result":result});
         }
         if request.method.starts_with("chatgpt.") {
-            return match self
+            let result = self
                 .chatgpt
                 .lock()
                 .await
                 .dispatch(&request.method, request.params)
-                .await
-            {
+                .await;
+            let changed = match request.method.as_str() {
+                "chatgpt.poll" => result.as_ref().is_ok_and(|value| value["pending"] != true),
+                "chatgpt.restore" | "chatgpt.select" | "chatgpt.models" | "chatgpt.signOut" => true,
+                _ => false,
+            };
+            if changed {
+                if let Err(error) = self
+                    .account_request("desktop.syncModels", Value::Null)
+                    .await
+                {
+                    return rpc_error(id, error.to_string());
+                }
+            }
+            return match result {
                 Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                 Err(error) => rpc_error(id, error),
             };
@@ -653,9 +668,15 @@ impl DesktopRpc {
             Ok(value) => value,
             Err(error) => return rpc_error(id, error.to_string()),
         };
+        let chatgpt = self
+            .chatgpt
+            .lock()
+            .await
+            .accounts_for_provider()
+            .unwrap_or_default();
         let account = self.community.lock().await;
         let keys = self.keys.lock().await;
-        let model_state = match desktop_models(&config, &keys, &account) {
+        let model_state = match desktop_models(&config, &keys, &account, chatgpt, &self.chatgpt) {
             Ok((_, registry)) if registry.list().is_empty() => "missing",
             Ok(_) => "ready",
             Err(_) => "error",
@@ -739,7 +760,14 @@ impl DesktopRpc {
         let models = Config::load(&self.config_path)?;
         base.providers = models.providers;
         base.studio = models.studio;
+        drop(account);
         let mut service = self.kernel.lock().await;
+        let chatgpt_snapshot = self
+            .chatgpt
+            .lock()
+            .await
+            .accounts_for_provider()
+            .unwrap_or_default();
         let mut keys = self.keys.lock().await;
         if method == "desktop.start" {
             let supplied: BTreeMap<String, String> = serde_json::from_value(params)?;
@@ -758,10 +786,12 @@ impl DesktopRpc {
                 }
             }
         }
+        let account = self.community.lock().await;
         if method == "desktop.status" {
             account.resume_catalog().await.map_err(anyhow::Error::msg)?;
         }
-        let (config, registry) = desktop_models(&base, &keys, &account)?;
+        let (config, registry) =
+            desktop_models(&base, &keys, &account, chatgpt_snapshot, &self.chatgpt)?;
         let ready = !registry.list().is_empty();
         if let Some(handler) = service.as_ref() {
             handler.kernel().set_models(config, registry);
@@ -962,12 +992,17 @@ fn desktop_models(
     base: &Config,
     keys: &BTreeMap<String, SecretString>,
     account: &Community,
+    chatgpt_accounts: Vec<crate::chatgpt_oauth::ChatGptProviderAccount>,
+    chatgpt: &Arc<Mutex<crate::chatgpt_oauth::ChatGptAuth>>,
 ) -> Result<(Config, ProviderRegistry)> {
     let mut config = base.clone();
     let imported = crate::astra::load_keys(&config.storage.data_dir);
     config.providers.clear();
     let mut providers = Vec::<Arc<dyn Provider>>::new();
     for entry in &base.providers {
+        if entry.id.starts_with("chatgpt-") {
+            continue;
+        }
         let key = entry
             .api_key_env
             .as_ref()
@@ -1035,6 +1070,53 @@ fn desktop_models(
             ..Default::default()
         });
         providers.push(Arc::new(relay));
+    }
+    config
+        .studio
+        .profiles
+        .retain(|profile| !profile.id.starts_with("chatgpt-"));
+    for account in chatgpt_accounts {
+        let models = account
+            .models
+            .into_iter()
+            .map(|model| {
+                let mut entry = StudioModel::basic(model.slug);
+                entry.name = model.display_name;
+                entry
+            })
+            .collect::<Vec<_>>();
+        let Some(model) = models.first().map(|model| model.id.clone()) else {
+            continue;
+        };
+        let provider = crate::chatgpt_provider::ChatGptProvider::new(
+            account.provider_id.clone(),
+            account.id,
+            account.account_scope.clone(),
+            chatgpt.clone(),
+        )?;
+        let base_url = crate::chatgpt_oauth::RESOURCE.to_owned();
+        config.studio.profiles.push(StudioProfile {
+            id: account.provider_id.clone(),
+            name: "ChatGPT".into(),
+            api_protocol: "responses".into(),
+            base_url: base_url.clone(),
+            api_key_env: String::new(),
+            registry_vendor: "openai".into(),
+            system_prompt: String::new(),
+            astra: Default::default(),
+            timeout_secs: 180,
+            model: model.clone(),
+            models,
+        });
+        config.providers.push(ProviderConfig {
+            id: account.provider_id,
+            kind: ProviderKind::Responses,
+            base_url,
+            model,
+            timeout_secs: 180,
+            ..Default::default()
+        });
+        providers.push(Arc::new(provider));
     }
     let registry = if providers.is_empty() {
         ProviderRegistry::default()

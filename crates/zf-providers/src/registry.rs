@@ -86,6 +86,7 @@ impl ProviderRegistry {
                 id: provider.id().to_string(),
                 kind: provider.kind(),
                 default: provider.id() == self.default_id,
+                account_scope: provider.account_scope().map(str::to_owned),
             })
             .collect()
     }
@@ -96,4 +97,5 @@ pub struct ProviderInfo {
     pub id: String,
     pub kind: ProviderKind,
     pub default: bool,
+    pub account_scope: Option<String>,
 }

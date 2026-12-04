@@ -2,7 +2,7 @@
 // plus the provider-scoped list renderer from model-manager.js.
 import {elem,svgIcon,modelLogo,chevron,busyButton,actionButton} from "./primitives.js";
 import {enhanceSelect} from "/choices.js";
-export function createAstraComposer({t,ready,showConnection,showSettings,refreshModels,onChange}) {
+export function createAstraComposer({t,ready,showConnection,showSettings,refreshModels,onChange,openPlanUsage}) {
 const $=selector=>document.querySelector(selector);
 const state={settings:{models:[]}};
 let providerRows=[];
@@ -25,6 +25,9 @@ const pickerTitle=elem('div','picker-caption','选择模型');const providerLabe
 const search=elem('input','model-search');search.placeholder='搜索或输入模型 ID';search.setAttribute('aria-label','搜索或输入模型 ID');search.maxLength=200;picker.append(search);
 const modelList=elem('div','picker-models');modelList.setAttribute('role','listbox');modelList.setAttribute('aria-label','模型');picker.append(modelList);
 const modelFooter=elem('div','picker-footer');const fetchModels=elem('button','','刷新模型列表');fetchModels.type='button';const modelSettings=elem('button','','接口设置');modelSettings.type='button';modelFooter.append(fetchModels,modelSettings);picker.append(modelFooter);const modelStatus=elem('p','picker-status');modelStatus.setAttribute('role','status');picker.append(modelStatus);document.body.append(picker);
+const planUsage=actionButton('', safely(async () => openPlanUsage?.()));
+planUsage.hidden=true;
+modelFooter.append(planUsage);
 const reasoningButton=elem('button','reasoning-pill','默认');reasoningButton.type='button';reasoningButton.id='reasoning-pill';reasoningButton.setAttribute('aria-expanded','false');reasoningButton.setAttribute('aria-controls','reasoning-popover');$('#model-pill').after(reasoningButton);
 const reasoningPopover=elem('section','reasoning-popover floating-control');reasoningPopover.id='reasoning-popover';reasoningPopover.hidden=true;reasoningPopover.setAttribute('aria-label','思考强度');
 const reasoningTop=elem('div','reasoning-top');reasoningTop.append(svgIcon('tools'));const strengthLabel=elem('strong','','默认');const resetReasoning=elem('button','','↺');resetReasoning.type='button';resetReasoning.setAttribute('aria-label','重置思考强度');reasoningTop.append(strengthLabel,resetReasoning);
@@ -73,6 +76,7 @@ function toggleReasoningControl(trigger){
 function openModelPicker(){if (!ready()) {showConnection();return;} const wasOpen=!picker.hidden;closeComposerControls();if(wasOpen)return;picker.hidden=false;$('#model-pill').setAttribute('aria-controls','model-picker');$('#model-pill').setAttribute('aria-expanded','true');search.value='';renderModelChoices();placeControl(picker,$('#model-pill'));search.focus({preventScroll:true})}
 function useModel(model){
   const selected = providerRows.find(item=>item.id===$('#provider-select').value);
+  if (selected?.account_scope && (!model || !selected.models.some(item=>item.id===model))) return;
   if (selected?.id==="zhufeng-community" && model && model!=="AutoRouter" && !selected.models.some(item=>item.id===model)) return;
   $('#runtime-model').value=model;saveRuntime();syncComposerControls();closeComposerControls();$('#model-pill').focus()}
 let renderModelChoices;
@@ -101,7 +105,15 @@ reasoningButton.onclick=()=>toggleReasoningControl(reasoningButton);
 slider.oninput=()=>{$('#reasoning-select').value=strengths[Number(slider.value)];saveRuntime();syncComposerControls()};resetReasoning.onclick=()=>{$('#reasoning-select').value='default';saveRuntime();syncComposerControls()};reasoningModel.onclick=openModelPicker;
 modelSettings.onclick=()=>{closeComposerControls();showSettings()};
 fetchModels.onclick=safely(async()=>{const generation=++modelFetch,pid=$('#provider-select').value;busyButton(fetchModels,true,'读取中…');modelStatus.textContent='';try{const result=await refreshModels(pid);if(generation!==modelFetch||pid!==$('#provider-select').value)return;availableModels=result.models;renderModelChoices();modelStatus.textContent='已读取 '+result.models.length+' 个模型';placeControl(picker,$('#model-pill'))}catch(e){modelStatus.textContent=e.message}finally{busyButton(fetchModels,false)}});
-$('#provider-select').addEventListener('change',()=>{availableModels=[];++modelFetch;$('#runtime-model').value='';saveRuntime();search.value='';modelStatus.textContent='';renderModelChoices();syncComposerControls();placeControl(picker,$('#model-pill'))});
+$('#provider-select').addEventListener('change',()=>{
+  availableModels=[];
+  ++modelFetch;
+  $('#runtime-model').value='';
+  search.value='';
+  modelStatus.textContent='';
+  renderModelChoices();
+  placeControl(picker,$('#model-pill'));
+});
 $('#runtime-model').addEventListener('change',syncComposerControls);$('#reasoning-select').addEventListener('change',syncComposerControls);
 document.addEventListener('pointerdown',e=>{if(!e.target.closest('.floating-control,#model-pill,#reasoning-pill,[data-reasoning-trigger]'))closeComposerControls()});document.addEventListener('keydown',e=>{if(e.key==='Escape'&&(!picker.hidden||!reasoningPopover.hidden)){e.preventDefault();e.stopImmediatePropagation();closeComposerControls(true)}},true);window.addEventListener('resize',()=>closeComposerControls());document.addEventListener('scroll',event=>{
   if (event.target.closest?.('.floating-control')) return;
@@ -143,8 +155,9 @@ syncComposerControls = function () {
   previousManagerSync();
   const id = chosenModel(),
     name = friendlyModelName(id);
+  const unavailable = state.settings.unavailable && !$("#provider-select").value;
   const label = $("#model-pill .model-name");
-  if (label) label.textContent = name || "选择模型";
+  if (label) label.textContent = unavailable ? t("chatgptSelectModel") : name || "选择模型";
   reasoningModel.replaceChildren(
     modelLogo(id),
     elem("span", name ? "model-display-name" : "", name || "选择模型"),
@@ -163,7 +176,16 @@ renderModelChoices = function () {
       state.settings,
     current = chosenModel(),
     query = search.value.trim().toLowerCase();
-  const candidates = [
+  if (config.unavailable) {
+    planUsage.hidden = true;
+    fetchModels.disabled = true;
+    modelList.append(elem('p', 'picker-status', t('chatgptSelectModel')));
+    return;
+  }
+  fetchModels.disabled = false;
+  planUsage.hidden = !config.account_scope;
+  planUsage.textContent = t('chatgptUsage');
+  const candidates = config.account_scope ? config.models.map(model => model.id) : [
     ...new Set(
       [
         config.model,
@@ -186,7 +208,7 @@ renderModelChoices = function () {
     d,
     elem("span", "checkmark", !$("#runtime-model").value ? "✓" : ""),
   );
-  if (!query) modelList.append(fallback);
+  if (!query && !config.account_scope) modelList.append(fallback);
   for (const id of candidates.filter((id) =>
     (id + " " + friendlyModelName(id)).toLowerCase().includes(query),
   )) {
@@ -209,8 +231,8 @@ renderModelChoices = function () {
   automatic.setAttribute("role","option");
   automatic.setAttribute("aria-selected",String(current==="AutoRouter"));
   automatic.append(svgIcon("review"),elem("span","model-display-name",t("autoRouter")),elem("span","checkmark",current==="AutoRouter"?"✓":""));
-  if (!query || "autorouter".includes(query)) modelList.prepend(automatic);
-  if (config.id!=="zhufeng-community" && query && !candidates.some((id) => id.toLowerCase() === query)) {
+  if (!config.account_scope && (!query || "autorouter".includes(query))) modelList.prepend(automatic);
+  if (!config.account_scope && config.id!=="zhufeng-community" && query && !candidates.some((id) => id.toLowerCase() === query)) {
     const custom = actionButton(
       "使用模型 ID：" + search.value.trim(),
       () => useModel(search.value.trim()),
@@ -227,10 +249,18 @@ function sync(providers,selection) {
   const oldProvider=$("#provider-select").value;
   providerRows=providers;
   state.settings=providers.find(item=>item.default)||{models:[]};
+  const stalePlan=selection.provider?.startsWith("chatgpt-") && !providers.some(item=>item.id===selection.provider);
+  if (stalePlan) state.settings={models:[], unavailable:true};
   const active=providers.find(item=>item.id===selection.provider)||state.settings;
   const control=$("#provider-select");
   if ([...control.options].map(item=>item.value+":"+item.text).join("|")!==providers.map(item=>item.id+":"+item.name).join("|")) {
     control.replaceChildren(...providers.map(item=>new Option(item.name,item.id)));
+  }
+  control.querySelector('option[value=""]')?.remove();
+  if (stalePlan) {
+    const placeholder=new Option(t("chatgptSelectModel"), "");
+    placeholder.disabled=true;
+    control.prepend(placeholder);
   }
   control.value=active.id||"";
   if (oldProvider!==control.value) availableModels=[];

@@ -18,7 +18,7 @@ Windows 桌面工作台由 `zf-desktop` 提供。它通过 WebView2 私有协议
 
 ### 首次引导与重置
 
-首次引导依次选择语言与外观、阅读并同意带版本的隐私与数据协议、登录或跳过、检查与预加载、查看简介。可选日活统计默认关闭，在引导完成时提交。配置检查使用 `desktop.preload` 核对工作区目录与模型配置，同时预读首批会话和旧画布布局，进入工作台时复用这两项结果。
+首次引导先展示统一登录入口，然后依次选择语言与外观、阅读并同意带版本的隐私与数据协议、登录或跳过、检查与预加载、查看简介。首次授权只在同意协议后发起。可选日活统计默认关闭，在引导完成时提交。配置检查使用 `desktop.preload` 核对工作区目录与模型配置，同时预读首批会话和旧画布布局，进入工作台时复用这两项结果。
 
 `desktop.reset` 需要 `{"confirmed":true}`。桌面清除保存的账号、模型凭据、插件授权、个性化和统计设置，保留工作区路径、文件、历史会话、画布及已安装的插件包。有运行中的任务时可结束任务后再重试。重启后按重置标记清理工作台偏好并重开首次引导。
 
@@ -36,9 +36,11 @@ Windows 桌面工作台由 `zf-desktop` 提供。它通过 WebView2 私有协议
 
 ## 使用 ChatGPT 登录
 
-首次引导和「设置 → ChatGPT 账号」提供系统浏览器授权。桌面使用 OpenAI 的公开动态注册入口，分别保存每次注册签发的客户端 ID 与验证过的 `sub`。程序验证 ID 令牌签名、签发方、受众、过期时间和本次随机 `nonce`，将浏览器回调限定在 `127.0.0.1` 的 `/auth/callback`。程序检查 `state` 后以 PKCE S256 换取凭据。
+首次引导和「设置 → 账号与登录」提供系统浏览器授权。桌面使用 OpenAI 的公开动态注册入口，分别保存每次注册签发的客户端 ID 与验证过的 `sub`。程序验证 ID 令牌签名、签发方、受众、过期时间和本次随机 `nonce`，将浏览器回调限定在 `127.0.0.1` 的 `/auth/callback`。程序检查 `state` 后以 PKCE S256 换取凭据。
 
-`chatgpt.accounts` 返回账号的本机标识、名称、邮箱和连接状态。`chatgpt.start`、`chatgpt.poll`、`chatgpt.cancel` 管理授权。`chatgpt.restore` 尝试续期，`chatgpt.signOut` 尝试撤销刷新令牌并清除本机凭据，保留此账号的注册以便再次登录。凭据使用 Windows DPAPI 存储。此入口按开源流程申请身份、续期及套餐权限。用户在 OpenAI 页面确认，Vesper 根据实际授予的 scope 保存身份与凭据。模型请求继续使用「模型」页配置。
+`chatgpt.accounts` 返回账号的本机标识、名称、邮箱和连接状态。`chatgpt.start`、`chatgpt.poll`、`chatgpt.cancel` 管理授权。`chatgpt.restore` 尝试续期，`chatgpt.select` 切换已保存账号，`chatgpt.models` 刷新当前账号的模型目录。`chatgpt.signOut` 尝试撤销刷新令牌并清除本机凭据，保留此账号的注册以便再次登录。凭据和模型缓存使用 Windows DPAPI 存储。
+
+拿到 `resource.invoke` 和 `chatgpt.tokens.use.direct` 后，Vesper 从 OpenAI 的 `/v1/models` 拉取可见套餐模型。选择器显示目录名称，实际将对应的 `slug` 发给 `/v1/responses`，请求使用 `stream: true` 和 `store: false`。套餐模型需要明确选择，不能由 AutoRouter 选中，也不会自动换至 API Key。会话在首次发送时绑定所用 ChatGPT 账号。Google 登录暂为预留入口。
 
 [OpenAI 注册与登录](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) · [账号与会话](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
 

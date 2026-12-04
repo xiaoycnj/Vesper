@@ -97,7 +97,7 @@ impl Provider for Relay {
     fn kind(&self) -> ProviderKind {
         ProviderKind::OpenAi
     }
-    fn account_scope(&self) -> Option<&str> {
+    fn community_account_id(&self) -> Option<&str> {
         Some(&self.account_id)
     }
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {

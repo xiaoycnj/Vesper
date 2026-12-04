@@ -1,7 +1,7 @@
 import { element, icon } from "./content.js";
 import { currentLocaleChoice, setLocale, t } from "./i18n.js";
 import { applyTheme, getPref, setPref, privacyTerms, PRIVACY_VERSION } from "./panels.js";
-import { chatGptAccounts } from "./chatgpt-login.js";
+import { accountBadge, chatGptAccounts, providerIcon } from "./chatgpt-login.js";
 
 function button(label, action, variant = "text-button") {
   const node = element("button", variant, t(label));
@@ -122,9 +122,11 @@ function themeChoices() {
   return container;
 }
 
-export function createCommunity({ rpc, openDialog, dialog, updateLocale, accountChanged, showStatus, onboardAssistant, openSettings, openPersonalization }) {
+export function createCommunity({ rpc, openDialog, dialog, updateLocale, accountChanged, chatGptChanged, showStatus, onboardAssistant, openSettings, openPersonalization }) {
   let session = { connected: false };
-  let step = "language";
+  let step = "welcome";
+  let skipAccount = false;
+  let openModelsAfterSetup = false;
   let assistantDraft = "";
   let setupAccepted = false;
   let setupActivity = false;
@@ -234,12 +236,50 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     return section;
   }
 
+  function accountCenter({ onCommunity, onChatGpt, authorize, onApi, compact = false } = {}) {
+    const center = element("section", "vesper-account-center");
+    const methods = element("div", "vesper-account-methods");
+    const form = element("div", "vesper-community-form");
+    form.hidden = true;
+    const google = button("accountContinueGoogle", () => {}, "account-method");
+    google.prepend(providerIcon("google"));
+    google.disabled = true;
+    google.title = t("accountGooglePending");
+    google.setAttribute("aria-label", `${t("accountContinueGoogle")} · ${t("accountGooglePending")}`);
+    const useCommunity = button("accountContinueCommunity", () => {
+      const open = () => {
+        form.hidden = !form.hidden;
+        useCommunity.setAttribute("aria-expanded", String(!form.hidden));
+        if (!form.hidden) form.querySelector("input")?.focus();
+      };
+      if (authorize) authorize();
+      else open();
+    }, "account-method");
+    useCommunity.setAttribute("aria-expanded", String(!form.hidden));
+    useCommunity.prepend(providerIcon("zhufeng"));
+    if (!authorize) form.append(signInMethods(onCommunity, null, () => center.isConnected && !form.hidden &&
+      (!center.closest("dialog") || center.closest("dialog").open)));
+    const chatgpt = chatGptAccounts(rpc, { compact, onChanged: onChatGpt, authorize });
+    methods.append(chatgpt, google, useCommunity, form);
+    if (onApi) {
+      const key = button("accountConnectKey", onApi, "account-method");
+      key.prepend(icon("key"));
+      methods.append(element("div", "vesper-account-divider", t("accountOrApi")), key);
+    }
+    center.append(methods);
+    return center;
+  }
+
   function showLogin({ target, add = false, after } = {}) {
+    if (!target && !add) { void manageAccounts(); return; }
     if (signin.open) return;
     const art = element("div", "status-art signin-art");
     art.setAttribute("aria-hidden", "true");
     const preview = element("div", "signin-illustration");
-    preview.append(element("div", "signin-illustration-bar"), icon("lock"), element("span", "", "∞"));
+    const brand = element("img", "vesper-account-logo");
+    brand.src = "/brand/vesper.png";
+    brand.alt = "";
+    preview.append(element("div", "signin-illustration-bar"), brand);
     art.append(preview);
     const close = button("close", () => signin.close(), "icon-button status-close");
     close.textContent = "";
@@ -255,7 +295,6 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
       await after?.();
     }, null, () => signin.open && section.isConnected, target);
     section.append(title, methods, element("p", "signin-help", t("communityPrivacy")));
-    if (!target && !add) section.append(chatGptAccounts(rpc, { compact: true }));
     signin.replaceChildren(art, close, section);
     signin.showModal();
   }
@@ -267,7 +306,7 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
   function accountHeader(account) {
     const row = element("div", "account-identity");
     const title = account ? accountTitle(account) : t("communityNoActiveAccount");
-    const avatar = element("span", "account-initial", account ? Array.from(title)[0] : "");
+    const avatar = account ? accountBadge(title, "zhufeng") : element("span", "account-initial");
     avatar.setAttribute("aria-hidden", "true");
     if (!account) avatar.append(icon("person"));
     const info = element("div", "account-text");
@@ -367,7 +406,7 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
         });
         list.append(option);
       }
-      panel.append(list, element("hr"), accountButton("communityAddAccount", "plus", () => { hideMenu(); showLogin({ add: true }); }));
+      panel.append(list, element("hr"), accountButton("communityAddAccount", "plus", () => { hideMenu(); void manageAccounts(); }));
     }
     menu.replaceChildren(panel, feedback);
     if (!menu.matches(":popover-open")) menu.showPopover();
@@ -391,14 +430,19 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     }
   }
 
-  async function manageAccounts(confirmId) {
+  function buildAccountManager(confirmId) {
     const body = element("div", "community-panel community-accounts-panel");
     const list = element("div", "account-management-list");
     const feedback = notice();
-    body.append(list, accountButton("communityAddAccount", "plus", () => {
-      showLogin({ add: true, after: reload });
-    }), feedback);
-    openDialog(t("communityManageAccounts"), body);
+    body.append(accountCenter({
+      onCommunity: async value => {
+        setSession(value);
+        await accountChanged(value, "identity");
+        await reload();
+      },
+      onChatGpt: chatGptChanged,
+      onApi: () => openSettings("models"),
+    }), list, feedback);
     let confirmation = confirmId;
 
     async function reload() {
@@ -441,6 +485,18 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
         accountError(feedback, error);
       } finally { list.inert = false; }
     }
+    return { body, reload };
+  }
+
+  function accountSettings() {
+    const { body, reload } = buildAccountManager();
+    queueMicrotask(() => { if (body.isConnected) void reload(); });
+    return body;
+  }
+
+  async function manageAccounts(confirmId) {
+    const { body, reload } = buildAccountManager(confirmId);
+    openDialog(t("accountsCenter"), body);
     await reload();
   }
 
@@ -457,7 +513,7 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     const top = element("div", "setup-top");
     const steps = element("ol", "setup-steps");
     steps.setAttribute("aria-label", t("oobeGuide"));
-    const stepsList = [["language", "oobeLanguageStep"], ["privacy", "oobePrivacyStep"],
+    const stepsList = [["welcome", "accountsCenter"], ["language", "oobeLanguageStep"], ["privacy", "oobePrivacyStep"],
       ["account", "oobeAccountStep"], ["check", "oobeCheckStep"], ["intro", "oobeIntroStep"]];
     for (const [id, label] of stepsList) {
       const item = element("li", "", t(label));
@@ -479,6 +535,7 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     const copy = element("div", "setup-copy");
     const page = {
       language: ["oobeLanguageTitle", "oobeLanguageHelp"],
+      welcome: ["accountWelcome", "accountWelcomeDetail"],
       privacy: ["oobePrivacyTitle", "oobePrivacyHelp"],
       account: ["oobeAccountTitle", "oobeAccountHelp"],
       check: ["oobeCheckTitle", "oobeCheckHelp"],
@@ -494,9 +551,33 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
       step = stepsList[stepsList.findIndex(([id]) => id === step) + 1]?.[0] || "intro";
       drawOnboarding(onFinish);
     };
-    if (step === "language") {
+    if (step === "welcome") {
+      const brand = element("img", "vesper-account-logo");
+      brand.src = "/brand/vesper.png";
+      brand.alt = "";
+      copy.prepend(brand);
+      const proceed = () => { skipAccount = false; openModelsAfterSetup = false; next(); };
+      copy.append(accountCenter({ compact: true, authorize: proceed, onApi: () => {
+        skipAccount = true;
+        openModelsAfterSetup = true;
+        next();
+      } }), button("oobeSkip", () => { skipAccount = true; openModelsAfterSetup = false; next(); }, "text-button vesper-skip"));
+      const theme = button("oobeTheme", () => {
+        setPref("theme", document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+        applyTheme();
+      });
+      const locale = button("oobeLanguage", () => {
+        setLocale(t("accountLocaleToggle") === "EN" ? "en" : "zh-CN");
+        updateLocale();
+        drawOnboarding(onFinish, false);
+        root.querySelector(".vesper-welcome-locale")?.focus();
+      }, "text-button vesper-welcome-locale");
+      locale.setAttribute("aria-label", t("oobeLanguage"));
+      locale.textContent = t("accountLocaleToggle");
+      top.replaceChildren(theme, locale);
+    } else if (step === "language") {
       const actions = element("div", "setup-actions");
-      actions.append(button("oobeContinue", next, "primary-button"));
+      actions.append(button("oobeContinue", next, "primary-button"), button("oobeBack", () => { step = "welcome"; drawOnboarding(onFinish); }));
       copy.append(themeChoices(), actions);
     } else if (step === "privacy") {
       const checks = element("div", "setup-consents");
@@ -513,7 +594,10 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
         checks.append(row);
       }
       const actions = element("div", "setup-actions");
-      const proceed = button("oobeContinue", next, "primary-button");
+      const proceed = button("oobeContinue", () => {
+        if (!skipAccount) next();
+        else { step = "check"; drawOnboarding(onFinish); }
+      }, "primary-button");
       proceed.disabled = !setupAccepted;
       checks.querySelector('input[type="checkbox"]').addEventListener("change", () => { proceed.disabled = !setupAccepted; });
       const back = button("oobeBack", () => { step = "language"; drawOnboarding(onFinish); });
@@ -530,12 +614,15 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
         const actions = element("div", "setup-actions");
         continueWithoutCommunity = button("oobeSkip", next);
         actions.append(continueWithoutCommunity, back);
-        copy.append(signInMethods(value => { setSession(value); drawOnboarding(onFinish); },
-          null, () => !root.hidden && copy.isConnected), actions);
+        copy.append(actions);
       }
-      copy.append(chatGptAccounts(rpc, { compact: true, onConnected: () => {
-        if (continueWithoutCommunity) continueWithoutCommunity.textContent = t("oobeContinue");
-      } }), element("p", "setup-foot", t("communityPrivacy")));
+      copy.insertBefore(accountCenter({ compact: true,
+        onCommunity: value => { setSession(value); drawOnboarding(onFinish); },
+        onChatGpt: value => {
+          if (continueWithoutCommunity && value?.accounts?.some(row => row.active && row.connected)) continueWithoutCommunity.textContent = t("oobeContinue");
+        },
+      }), copy.querySelector(".setup-actions"));
+      copy.append(element("p", "setup-foot", t("communityPrivacy")));
     } else if (step === "check") {
       const status = element("div", "setup-checks");
       status.setAttribute("role", "status");
@@ -586,6 +673,7 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
           delete root.dataset.leaving;
           document.querySelector(".app").inert = false;
           onFinish(warmedWorkspace);
+          if (openModelsAfterSetup) openSettings("models");
         } catch (error) {
           message.textContent = t(error.message.replace(/^invalid request: /, ""));
           message.dataset.error = "true";
@@ -653,7 +741,7 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
       return;
     }
     const root = document.querySelector("#onboarding");
-    step = "language";
+    step = "welcome";
     setupAccepted = false;
     setupActivity = false;
     document.querySelector(".app").inert = true;
@@ -780,5 +868,5 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
     void load();
   }
 
-  return { firstRun, manage, openMenu, manageAccounts, setSession };
+  return { firstRun, manage, openMenu, manageAccounts, accountSettings, setSession };
 }

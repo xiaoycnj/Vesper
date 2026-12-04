@@ -301,3 +301,38 @@ html[data-motion="off"] :is(.setup-prism, .setup-rays, .setup-layout, .setup-cop
 .chatgpt-identity { min-width: 0; overflow-wrap: anywhere; }
 .chatgpt-identity small { display: block; color: var(--muted); margin-top: 4px; }
 .chatgpt-account-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+
+.vesper-account-center { width: 100%; }
+.vesper-account-methods { display: grid; gap: 10px; }
+.vesper-account-methods :is(.chatgpt-accounts, .setup-actions) { margin: 0; }
+.vesper-account-methods .chatgpt-registry:not(:empty) { margin-top: 10px; }
+.vesper-account-methods .community-feedback:empty { display: none; }
+.vesper-account-logo { width: 70px; height: 70px; object-fit: contain; }
+.account-method {
+  position: relative; display: flex; width: 100%; align-items: center; justify-content: center;
+  min-height: 50px; padding: 10px 44px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--canvas); color: var(--ink); font-size: 14px; font-weight: 600;
+  transition: background-color .18s ease, border-color .18s ease;
+}
+.account-method:not(:disabled):hover { border-color: var(--muted); }
+.account-method:disabled { opacity: .64; cursor: default; }
+.account-method > :is(.provider-icon, svg) { position: absolute; inset-inline-start: 18px; width: 21px; height: 21px; }
+.account-method.chatgpt-signin { color: var(--canvas); background: var(--ink); }
+.account-method.chatgpt-signin .provider-openai { filter: invert(1); }
+[data-theme="dark"] .account-method.chatgpt-signin .provider-openai { filter: none; }
+.vesper-account-divider { display: flex; align-items: center; gap: 12px; margin: 5px 0; color: var(--muted); font-size: 12px; }
+.vesper-account-divider::before, .vesper-account-divider::after { content: ""; height: 1px; flex: 1; background: var(--line); }
+.provider-avatar { position: relative; flex: none; }
+.provider-avatar .provider-icon {
+  position: absolute; bottom: -3px; right: -3px; width: 18px; height: 18px; padding: 2px;
+  border-radius: 50%; background: white; box-shadow: 0 0 0 2px var(--canvas);
+}
+.chatgpt-identity { display: flex; align-items: center; gap: 10px; }
+.onboarding[data-step="welcome"] .setup-layout { display: block; width: min(440px, 100%); min-height: 0; border: 0; background: transparent; box-shadow: none; }
+.onboarding[data-step="welcome"] .setup-art { display: none; }
+.onboarding[data-step="welcome"] .setup-content { padding: 0 15px 16px; }
+.onboarding[data-step="welcome"] .setup-top { position: fixed; top: 0; right: 0; z-index: 1; display: flex; gap: 6px; }
+.onboarding[data-step="welcome"] .setup-copy { text-align: center; padding: 36px 0 0; }
+.onboarding[data-step="welcome"] .setup-copy h1 { margin-top: 14px; font-size: 30px; letter-spacing: 0; }
+.onboarding[data-step="welcome"] .setup-lead { margin-bottom: 24px; }
+.vesper-skip { margin-top: 12px; }
