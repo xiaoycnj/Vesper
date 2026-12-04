@@ -30,7 +30,7 @@ mod tests {
             .unwrap()
             .as_secs();
         let signature = super::webhook::create_signature(payload, b"secret", timestamp).unwrap();
-        assert!(verify_signature(payload, b"secret", &signature).unwrap());
-        assert!(verify_signature(payload, b"secret", "x").is_err());
+        assert!(verify_signature(payload, b"secret", &signature, 300).unwrap());
+        assert!(verify_signature(payload, b"secret", "x", 300).is_err());
     }
 }

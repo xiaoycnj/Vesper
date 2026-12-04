@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
+    body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode},
     Json, Router,
@@ -26,7 +27,12 @@ pub struct WebhookState {
     pub tolerance_secs: u64,
 }
 
-pub fn verify_signature(payload: &[u8], secret: &[u8], header: &str) -> Result<bool> {
+pub fn verify_signature(
+    payload: &[u8],
+    secret: &[u8],
+    header: &str,
+    tolerance_secs: u64,
+) -> Result<bool> {
     let (timestamp, signature) = header
         .split_once(',')
         .and_then(|(timestamp, signature)| {
@@ -41,7 +47,7 @@ pub fn verify_signature(payload: &[u8], secret: &[u8], header: &str) -> Result<b
         .duration_since(UNIX_EPOCH)
         .map_err(|error| Error::InvalidRequest(error.to_string()))?
         .as_secs();
-    if now.abs_diff(timestamp) > 300 {
+    if now.abs_diff(timestamp) > tolerance_secs {
         return Ok(false);
     }
     let expected = create_signature(payload, secret, timestamp)?
@@ -73,18 +79,52 @@ pub fn router() -> Router<WebhookState> {
 async fn handler(
     State(state): State<WebhookState>,
     headers: HeaderMap,
-    Json(request): Json<WebhookRequest>,
+    body: Bytes,
 ) -> std::result::Result<Json<Value>, StatusCode> {
     let signature = headers
         .get("x-zf-signature")
         .and_then(|value| value.to_str().ok())
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let payload = serde_json::to_vec(&request).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let valid = verify_signature(&payload, &state.secret, signature)
+    let valid = verify_signature(&body, &state.secret, signature, state.tolerance_secs)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    valid
-        .then_some(Json(json!({"accepted": true})))
-        .ok_or(StatusCode::UNAUTHORIZED)
+    if !valid {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    serde_json::from_slice::<WebhookRequest>(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(Json(json!({"accepted": true})))
 }
 
 use serde_json::json;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[tokio::test]
+    async fn a_body_is_verified_as_the_bytes_the_sender_signed() {
+        let state = WebhookState {
+            secret: b"secret".to_vec(),
+            tolerance_secs: 300,
+        };
+        let body = br#"{"source": "ci", "payload": {"b": 1, "a": 2}}"#;
+        let signature = create_signature(body, &state.secret, now()).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-zf-signature", signature.parse().unwrap());
+        let accepted = handler(State(state), headers, Bytes::from_static(body)).await;
+        assert!(accepted.is_ok());
+    }
+
+    #[test]
+    fn the_configured_tolerance_bounds_the_signature_age() {
+        let signature = create_signature(b"{}", b"secret", now() - 60).unwrap();
+        assert!(verify_signature(b"{}", b"secret", &signature, 300).unwrap());
+        assert!(!verify_signature(b"{}", b"secret", &signature, 30).unwrap());
+    }
+}
