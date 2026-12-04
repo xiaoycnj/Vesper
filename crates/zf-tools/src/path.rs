@@ -39,8 +39,10 @@ pub fn resolve_workspace_path(
 }
 
 fn canonicalize_target(path: &Path, for_write: bool) -> Result<PathBuf> {
-    if path.exists() {
-        return std::fs::canonicalize(path).map_err(Error::Io);
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return std::fs::canonicalize(path).map_err(Error::Io),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::Io(error)),
     }
     if !for_write {
         return Err(Error::NotFound(format!(
@@ -118,5 +120,26 @@ mod tests {
             resolve_workspace_path(&context, "private/secret.txt", false),
             Err(Error::PolicyDenied(_))
         ));
+    }
+
+    #[test]
+    fn dangling_symlink_is_not_a_new_file_inside_the_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let outside = directory.path().join("outside.txt");
+        let link = workspace.join("notes.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &link);
+        // Windows creates symlinks only with Developer Mode or SeCreateSymbolicLinkPrivilege;
+        // without either it fails with ERROR_PRIVILEGE_NOT_HELD and the case cannot be built.
+        if matches!(&linked, Err(error) if error.raw_os_error() == Some(1314)) {
+            return;
+        }
+        linked.unwrap();
+        let context = context(workspace.canonicalize().unwrap());
+        assert!(resolve_workspace_path(&context, "notes.txt", true).is_err());
     }
 }
