@@ -73,8 +73,12 @@ try {
         'AutoRouter-LICENSE.txt' = 'components/astra/auto-router/LICENSE'
         'AutoRouter-NOTICE.txt' = 'components/astra/auto-router/NOTICE'
         'IUI-LICENSE.txt' = 'components/astra/iui/LICENSE'
+        'DshVisualOutput-LICENSE.txt' = 'components/dsh-visual-output/LICENSE'
+        'DeepSeekHarness-LICENSE.txt' = 'components/deepseek-harness/LICENSE'
+        'DshVisualAndFile-NOTICE.md' = 'docs/VISUAL_AND_FILE_NOTICES.md'
         'ModelConfigurator-LICENSE.txt' = 'components/astra/model-configurator/direct/LICENSE'
         'ModelIcons-LICENSE.txt' = 'components/astra/model-configurator/direct/icons/LICENSE'
+        'ProviderIcons-NOTICE.txt' = 'licenses/ProviderIcons-NOTICE.txt'
         'React-LICENSE.txt' = 'components/zf-in-dsh/vendor/LICENSE.react'
         'Zip-rs-LICENSE.txt' = 'components/zip-rs/LICENSE'
     }

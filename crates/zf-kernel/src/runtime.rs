@@ -430,12 +430,7 @@ impl Kernel {
     }
 
     pub async fn canvas_file(&self, path: &str) -> Result<Value> {
-        let call = ToolCall {
-            id: "canvas.preview".into(),
-            name: "fs.read".into(),
-            arguments: json!({"path":path}),
-        };
-        self.tools.execute(&self.tool_context, &call, false).await
+        zf_tools::read_workspace_file(&self.tool_context, path)
     }
 
     pub fn health(&self) -> Value {
@@ -540,10 +535,13 @@ impl Kernel {
         };
         let mut image_attempts = 0;
         let mut visual_feedback = Vec::<(usize, Message)>::new();
-        if !run.options.skills.iter().any(|skill| skill == "iui") {
+        if chat || !run.options.skills.iter().any(|skill| skill == "iui") {
             messages.push(Message::system(crate::studio::IUI));
         }
         if !chat {
+            messages.push(Message::system(
+                "For workspace files, use fs.search to locate a path or literal text and fs.read to inspect relevant lines. Continue a read with next_offset. When fs.edit is available, pass its source_hash and the exact text you want to replace. Use fs.write for full-file creation and fs.patch.apply for a prepared patch. Read before editing and wait for approval. Prefer these tools to shell file operations."
+            ));
             for instruction in skills {
                 messages.push(Message::system(instruction));
             }
@@ -659,7 +657,16 @@ impl Kernel {
         let mut tools = registry.definitions();
         if chat {
             tools.retain(|tool| {
-                matches!(tool.name.as_str(), "task.complete" | zf_tools::WEB_SEARCH)
+                matches!(
+                    tool.name.as_str(),
+                    "task.complete" | zf_tools::WEB_SEARCH | zf_tools::VISUAL_GUIDE
+                )
+            });
+        } else {
+            tools.retain(|tool| match tool.name.as_str() {
+                "fs.write" | "fs.edit" | "fs.patch.apply" => self.tool_context.allow_write,
+                "process.exec" => self.tool_context.allow_shell,
+                _ => true,
             });
         }
         if run.options.stream {
@@ -1014,6 +1021,8 @@ impl Kernel {
                 if let Some(object) = approval_arguments.as_object_mut() {
                     object.remove("content");
                     object.remove("patch");
+                    object.remove("old_string");
+                    object.remove("new_string");
                     object.remove("_approval_source_hash");
                     object.remove("_approval_source_exists");
                     if let Some(preview) = preview {
@@ -1136,7 +1145,31 @@ fn value_to_text(value: &Value) -> String {
 }
 
 fn tool_output_text(name: &str, value: &Value) -> String {
-    if name == "process.exec" && value.get("success").and_then(Value::as_bool) == Some(false) {
+    if name == "fs.read" {
+        let offset = value["offset"].as_u64().unwrap_or(1);
+        let lines = value["content"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .enumerate()
+            .map(|(index, line)| format!("{} | {line}", offset + index as u64))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "File: {}\nTotal lines: {}\nSource hash: {}\nNext offset: {}\n{}{}",
+            value["path"].as_str().unwrap_or_default(),
+            value["total_lines"],
+            value["source_hash"].as_str().unwrap_or_default(),
+            value["next_offset"],
+            if value["line_truncated"] == true {
+                "[A line was clipped to the output budget]\n"
+            } else {
+                ""
+            },
+            lines
+        )
+    } else if name == "process.exec" && value.get("success").and_then(Value::as_bool) == Some(false)
+    {
         let exit = value["exit_code"]
             .as_i64()
             .map_or_else(|| "unknown".to_string(), |code| code.to_string());
@@ -1181,7 +1214,16 @@ fn presentation_result(name: &str, value: &Value) -> Value {
             "stdout_truncated": value["stdout_truncated"],
             "stderr_truncated": value["stderr_truncated"],
         })
-    } else if matches!(name, "fs.write" | "fs.patch.apply") && value["written"] == true {
+    } else if matches!(name, "fs.read" | "fs.search") {
+        let mut presentation = value.clone();
+        presentation["kind"] = json!(if name == "fs.read" {
+            "file-read"
+        } else {
+            "file-search"
+        });
+        presentation
+    } else if matches!(name, "fs.write" | "fs.edit" | "fs.patch.apply") && value["written"] == true
+    {
         json!({
             "kind": "artifact",
             "path": value["path"],

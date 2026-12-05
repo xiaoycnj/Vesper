@@ -78,6 +78,17 @@ impl RpcService {
                 crate::extensions_rpc(&self.kernel.model_config(), method, params)
             }
             "project.activity" => self.kernel.storage().project_activity(),
+            "project.supervision" => {
+                let params: SupervisionParams = parse(params)?;
+                self.kernel.storage().project_supervision(&params.sessions)
+            }
+            "project.review" => {
+                let params: ReviewParams = parse(params)?;
+                self.kernel
+                    .storage()
+                    .review_team_run(&params.id, &params.verdict)?;
+                Ok(json!({"saved":true}))
+            }
             "canvas.snapshot" => self.kernel.storage().canvas_snapshot(),
             "canvas.file" => {
                 let path = params["path"]
@@ -113,13 +124,44 @@ impl RpcService {
                         "invalid collaboration assignment".into(),
                     ));
                 }
+                let requested = params.options.unwrap_or_default();
                 for id in [&params.from, &params.to] {
-                    if self.kernel.storage().get_session(id)?.mode() == zf_core::SessionMode::Chat {
+                    let session = self.kernel.storage().get_session(id)?;
+                    if session.mode() == zf_core::SessionMode::Chat {
                         return Err(Error::PolicyDenied("conversationWorkOnly".into()));
+                    }
+                    let metadata = &session.metadata;
+                    let account = metadata["community_account_id"].as_str();
+                    let scope = metadata["provider_account_scope"].as_str();
+                    if account.is_some() || scope.is_some() {
+                        let provider_id = requested
+                            .provider_id
+                            .as_deref()
+                            .ok_or_else(|| Error::PolicyDenied("providerSessionAccount".into()))?;
+                        let provider = self.kernel.providers().get(provider_id)?;
+                        if requested.routing.as_deref() == Some("auto")
+                            || account.is_some_and(|owner| {
+                                Some(owner) != provider.community_account_id()
+                                    || Some(owner) != requested.community_account_id.as_deref()
+                            })
+                            || scope.is_some_and(|owner| {
+                                Some(owner) != provider.account_scope()
+                                    || Some(owner) != requested.provider_account_scope.as_deref()
+                            })
+                        {
+                            return Err(Error::PolicyDenied("providerSessionAccount".into()));
+                        }
                     }
                 }
                 let options = RunOptions {
                     handoff_from: Some(params.from),
+                    provider_id: requested.provider_id,
+                    model: requested.model,
+                    reasoning: requested.reasoning,
+                    routing: requested.routing,
+                    provider_account_scope: requested.provider_account_scope,
+                    community_account_id: requested.community_account_id,
+                    stream: requested.stream,
                     ..RunOptions::default()
                 };
                 let run = self.kernel.start_run(&params.to, params.input, options)?;
@@ -265,10 +307,22 @@ struct LegacyHistoryParams {
 }
 
 #[derive(Deserialize)]
+struct SupervisionParams {
+    sessions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReviewParams {
+    id: String,
+    verdict: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct HandoffParams {
     from: String,
     to: String,
     input: String,
+    options: Option<RunOptions>,
 }
 
 #[derive(Debug, Deserialize)]

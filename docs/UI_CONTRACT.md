@@ -10,6 +10,8 @@ Windows 桌面工作台由 `zf-desktop` 提供。它通过 WebView2 私有协议
 - HTTP 服务启动强制要求 `ZF_ADMIN_TOKEN`，RPC 请求必须带 `Authorization: Bearer <token>`。
 - 请求体上限 4 MiB。
 
+IUI 保留 `iui` 围栏，并支持 `dsh-visual` SVG 和 `dsh-ui` 图表及卡片。所有可视内容在工作台本地校验和渲染，Mermaid 围栏显示源码。工作模式下，`fs.search` 查找文件名或匹配文本，`fs.read` 支持 1 起算的 `offset`、`limit` 和 `next_offset`，`fs.edit` 执行需审批的精确替换。读文件返回的 `source_hash` 可用于确认编辑依据。启用写入的入口为「设置 → 工作区 → 允许经审批写入文件」。[上游版本与许可](VISUAL_AND_FILE_NOTICES.md)
+
 桌面独立于模型连接提供 `desktop.info`，返回应用版本 `version` 和目标架构 `arch`。`desktop.breakReminder` 返回从窗口打开算起的剩余毫秒 `remaining_ms`。到三小时后返回 `0`，前端在弹窗显示后用 `{shown:true}` 确认，之后本窗口返回 `null`。刷新网页不会重置计时。
 
 ### 消息本机时间
@@ -69,6 +71,10 @@ Windows 桌面工作台由 `zf-desktop` 提供。它通过 WebView2 私有协议
 授权注册见 [朱峰社区桌面授权](COMMUNITY_OAUTH.md)。`run.progress` 支持可选的 `thinking` 游标并返回当前的布尔状态。前端只需要这个状态来呈现思考提示。
 
 项目仪表盘通过 `project.activity` 读取会话、运行和工具统计。桌面 RPC `studio.readMetric` 按 URL、选择器和属性读取网页值。 `studio.workspace` 和 `studio.saveWorkspace` 读取和保存本机工具工作目录与权限。
+
+任务监督通过 `project.supervision` 传入当前项目和账号可见的 `sessions`，返回活跃运行、各会话的最近一次运行，以及仍待验收或返工的团队任务。结果包含状态、时间、来源会话、待审批数量及人工验收结果，不含提示词、工具参数或运行输出。任务列表可直接进入会话查看审批或停止运行。团队成员页可显式选择来源会话和最多 12 个工作会话成员，每个接收成员通过现有的 `collab.dispatch` 独立启动任务。账号绑定的派发使用当前明确选择的供应商和账号，仍走普通运行权限。已完成的团队任务可经 `project.review` 保存 `accepted`（验收通过）或 `needs_changes`（需返工），记录保存在本机，标记返工不自动重跑。
+
+会话总览对大画布仅挂载视口及缓冲区附近的普通会话卡，运行中或展开的卡保持可用。搜索定位范围包含未挂载的会话，窗口坐标仍沿用现有画布视图数据。
 
 ## 方法
 

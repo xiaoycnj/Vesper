@@ -49,7 +49,20 @@ button:disabled { cursor: default; opacity: .53; }
 a { color: var(--accent-ink); text-underline-offset: .2em; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 [hidden] { display: none !important; }
+.context-menu { position: fixed; inset: auto; margin: 0; padding: 4px; width: max-content; min-width: 154px;
+  max-width: calc(100vw - 12px); border: 1px solid var(--line); border-radius: 10px;
+  color: var(--ink); background: var(--card); box-shadow: var(--shadow); }
+.context-menu button { display: block; width: 100%; border: 0; border-radius: 6px; padding: 7px 12px;
+  background: transparent; text-align: start; font-size: .9rem; }
+.context-menu button:not(:disabled):is(:hover, :focus-visible) { background: var(--hover); outline-offset: -2px; }
+.context-menu button:focus:not(:focus-visible) { outline: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .context-menu:popover-open { animation: context-menu-in .13s ease-out; }
+  @keyframes context-menu-in { from { opacity: 0; transform: translateY(-3px); } }
+}
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.tool-file-matches { display: grid; gap: 4px; max-height: 260px; overflow: auto; margin: 3px 0; padding-inline-start: 18px; }
+.tool-file-matches li { overflow-wrap: anywhere; }
 
 [data-icon] { display: inline-grid; place-items: center; flex: 0 0 auto; }
 [data-icon] svg { width: 17px; height: 17px; }

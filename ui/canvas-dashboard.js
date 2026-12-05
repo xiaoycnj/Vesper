@@ -1,6 +1,7 @@
 import { localeName, t } from "./i18n.js";
 import { element } from "./content.js";
 import { activityForEvent, createActivityLine } from "./run-activity.js";
+import { copyCanvasWindows, readCanvasClipboard, showCanvasMenu } from "./context-menu.js";
 
 let library;
 function loadLibrary() {
@@ -33,7 +34,7 @@ const message = (role, text) => ({ type: "event", event: {
 const wireEvent = (event, type, data) => ({ type: "event", event: {
   type, data, seq: event.seq, time: Date.parse(event.created_at),
 } });
-const artifactTools = { "fs.read": "read", "fs.write": "write", "fs.patch.apply": "edit",
+const artifactTools = { "fs.read": "read", "fs.write": "write", "fs.edit": "edit", "fs.patch.apply": "edit",
   "fs.patch.preview": "edit", "process.exec": "bash" };
 
 function eventRows(event, runId) {
@@ -51,7 +52,10 @@ function eventRows(event, runId) {
   if (event.kind === "tool.finished") {
     let output = payload.output ?? "";
     if (payload.name === "fs.read" && payload.ok) {
-      try { output = JSON.parse(output).content ?? output; } catch { /* Keep a clipped read result. */ }
+      if (typeof payload.result?.content === "string") output = payload.result.content;
+      else {
+        try { output = JSON.parse(output).content ?? output; } catch { /* Keep the old preview. */ }
+      }
     }
     return [wireEvent(event, "tool/result", { result: payload.result,
       message: { toolCallId: callId, isError: !payload.ok, content: textBlocks(output) },
@@ -385,15 +389,24 @@ function createBridge({ rpc, state, runOptions, openSession, getLayout, repaint,
 
 export function createCanvasDashboard(options) {
   let root, stop, generation = 0, libraryPromise, connectedLibrary;
-  const bridge = createBridge({ ...options, repaint: error => {
+  function bridgeError(error) {
     const notice = options.container.querySelector(".canvas-dashboard-status");
     notice.textContent = error?.message ?? "";
     notice.hidden = !error;
-  } });
+  }
+  const bridge = createBridge({ ...options, repaint: bridgeError });
   const locale = () => localeName() === "en" ? connectedLibrary.DICT_EN : connectedLibrary.DICT_ZH;
   const translate = key => locale()[key] ?? key;
   bridge.ctx.locale = { bind: () => translate };
   bridge.ctx.layout = { close: options.hide };
+  bridge.ctx.canvasMenu = {
+    show: (event, actions) => showCanvasMenu(event, { ...actions, settings: showSettings,
+      onError: error => options.openDialog(t("canvas"), element("p", "", error.message)) }),
+    copy: (windows, titles) => copyCanvasWindows("overview", windows, titles),
+    read: () => readCanvasClipboard("overview"),
+    create: createWindow,
+    unavailable: () => new Error(t("contextWindowUnavailable")),
+  };
 
   function load() {
     libraryPromise ??= loadLibrary().then(result => (connectedLibrary = result))
@@ -455,5 +468,12 @@ export function createCanvasDashboard(options) {
     return version;
   }
   function enable() { return load().then(loaded => loaded.settingsStore.set({ enabled: true })); }
-  return { mount, close, showSettings, enable, reveal: bridge.reveal };
+  async function createWindow() {
+    const request = generation;
+    const session = await options.newChat();
+    if (!session || request !== generation) return null;
+    bridge.reveal(session.id);
+    return session.id;
+  }
+  return { mount, close, showSettings, enable, createWindow };
 }

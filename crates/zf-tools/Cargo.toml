@@ -14,9 +14,8 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
-zf-core = { path = "../zf-core" }
-
-[dev-dependencies]
 tempfile.workspace = true
+tokio.workspace = true
+walkdir.workspace = true
+zf-core = { path = "../zf-core" }
 

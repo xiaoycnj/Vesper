@@ -87,6 +87,11 @@ impl Storage {
                     options TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, created_at);
+                CREATE TABLE IF NOT EXISTS run_reviews (
+                    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+                    verdict TEXT NOT NULL CHECK (verdict IN ('accepted','needs_changes')),
+                    updated_at TEXT NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS legacy_messages (
                     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -339,7 +344,10 @@ impl Storage {
              SELECT s.id,s.title,json_extract(s.metadata,'$.project_id'),json_extract(s.metadata,'$.team.codename'),
              json_extract(s.metadata,'$.team.team'),max(s.updated_at,coalesce(c.latest,s.updated_at)) AS latest,
              coalesce(c.runs,0),coalesce(c.done,0),coalesce(c.waiting,0),coalesce(c.failed,0),
-             coalesce(t.calls,0),coalesce(t.errors,0) FROM sessions s
+             coalesce(t.calls,0),coalesce(t.errors,0),
+             json_extract(s.metadata,'$.community_account_id'),
+             json_extract(s.metadata,'$.provider_account_scope'),
+             json_extract(s.metadata,'$.conversation_mode') FROM sessions s
              LEFT JOIN counts c ON c.session_id=s.id LEFT JOIN tools t ON t.session_id=s.id
              ORDER BY latest DESC,s.id"
         ).map_err(storage_error)?;
@@ -348,12 +356,81 @@ impl Storage {
             "project":row.get::<_,Option<String>>(2)?, "member":row.get::<_,Option<String>>(3)?,
             "team":row.get::<_,Option<String>>(4)?, "updated":row.get::<_,String>(5)?,
             "runs":row.get::<_,i64>(6)?, "completed":row.get::<_,i64>(7)?, "waiting":row.get::<_,i64>(8)?,
-            "failed":row.get::<_,i64>(9)?, "calls":row.get::<_,i64>(10)?, "errors":row.get::<_,i64>(11)?
+            "failed":row.get::<_,i64>(9)?, "calls":row.get::<_,i64>(10)?, "errors":row.get::<_,i64>(11)?,
+            "community_account_id":row.get::<_,Option<String>>(12)?,
+            "provider_account_scope":row.get::<_,Option<String>>(13)?,
+            "mode":row.get::<_,Option<String>>(14)?
         }))).map_err(storage_error)?;
         Ok(Value::Array(
             rows.collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(storage_error)?,
         ))
+    }
+
+    /// Active runs, recent runs and outstanding team reviews for the selected sessions.
+    /// Excludes prompts, output, model settings, and approval arguments.
+    pub fn project_supervision(&self, sessions: &[String]) -> Result<Value> {
+        const PAGE: usize = 1000;
+        if sessions.len() > 4000 || sessions.iter().any(|id| id.is_empty() || id.len() > 128) {
+            return Err(Error::InvalidRequest("invalid supervision scope".into()));
+        }
+        let ids = serde_json::to_string(sessions)?;
+        let connection = self.lock();
+        let mut stmt = connection.prepare(
+            "WITH scoped AS (SELECT DISTINCT value AS id FROM json_each(?1)),
+             recent AS (
+                SELECT (SELECT r.id FROM runs r WHERE r.session_id = s.id
+                    ORDER BY r.created_at DESC, r.id DESC LIMIT 1) AS id FROM scoped s
+             )
+             SELECT r.id, r.session_id, r.status, r.created_at, r.started_at, r.finished_at,
+                    json_extract(r.options, '$.handoff_from'),
+                    CASE WHEN r.status = 'waiting_approval' THEN
+                      (SELECT count(*) FROM approvals a WHERE a.run_id = r.id AND a.status = 'pending')
+                    ELSE 0 END,
+                    v.verdict
+             FROM scoped s JOIN runs r ON r.session_id = s.id
+             LEFT JOIN run_reviews v ON v.run_id = r.id
+             WHERE r.status IN ('queued','running','waiting_approval') OR r.id IN recent OR
+                   (r.status = 'completed' AND json_extract(r.options, '$.handoff_from') IS NOT NULL
+                    AND (v.verdict IS NULL OR v.verdict = 'needs_changes'))
+             ORDER BY CASE r.status WHEN 'waiting_approval' THEN 0 WHEN 'running' THEN 1
+                WHEN 'queued' THEN 2 ELSE 3 END, r.created_at DESC, r.id DESC LIMIT ?2"
+        ).map_err(storage_error)?;
+        let mut rows = stmt.query_map(params![ids, PAGE as i64 + 1], |row| Ok(serde_json::json!({
+            "id":row.get::<_,String>(0)?, "session_id":row.get::<_,String>(1)?,
+            "status":row.get::<_,String>(2)?, "created_at":row.get::<_,String>(3)?,
+            "started_at":row.get::<_,Option<String>>(4)?, "finished_at":row.get::<_,Option<String>>(5)?,
+            "handoff_from":row.get::<_,Option<String>>(6)?, "pending":row.get::<_,i64>(7)?,
+            "review":row.get::<_,Option<String>>(8)?
+        }))).map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>().map_err(storage_error)?;
+        let truncated = rows.len() > PAGE;
+        rows.truncate(PAGE);
+        Ok(serde_json::json!({"runs":rows,"truncated":truncated}))
+    }
+
+    pub fn review_team_run(&self, id: &str, verdict: &str) -> Result<()> {
+        if !matches!(verdict, "accepted" | "needs_changes") {
+            return Err(Error::InvalidRequest("unknown review outcome".into()));
+        }
+        let changed = self
+            .lock()
+            .execute(
+                "INSERT INTO run_reviews (run_id, verdict, updated_at)
+             SELECT id, ?2, ?3 FROM runs
+             WHERE id = ?1 AND status = 'completed'
+               AND json_extract(options, '$.handoff_from') IS NOT NULL
+             ON CONFLICT(run_id) DO UPDATE SET verdict = excluded.verdict,
+               updated_at = excluded.updated_at",
+                params![id, verdict, Utc::now().to_rfc3339()],
+            )
+            .map_err(storage_error)?;
+        if changed == 0 {
+            return Err(Error::InvalidRequest(
+                "only completed team tasks can be reviewed".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn delete_session(&self, id: &str) -> Result<bool> {
@@ -706,7 +783,9 @@ impl Storage {
             .execute(
                 "UPDATE approvals
                  SET status = ?2, resolved_at = ?3
-                 WHERE id = ?1 AND status = 'pending'",
+                 WHERE id = ?1 AND status = 'pending' AND EXISTS (
+                     SELECT 1 FROM runs r WHERE r.id = approvals.run_id
+                     AND r.status IN ('queued','running','waiting_approval'))",
                 params![id, status, now],
             )
             .map_err(storage_error)?;
@@ -718,7 +797,9 @@ impl Storage {
         let affected = connection.execute(
             "UPDATE approvals
              SET status = 'approved', resolved_at = ?2, arguments = json_set(arguments, '$.answer', json(?3))
-             WHERE id = ?1 AND status = 'pending' AND tool_name IN ('user.question','plan.review')",
+             WHERE id = ?1 AND status = 'pending' AND tool_name IN ('user.question','plan.review')
+               AND EXISTS (SELECT 1 FROM runs r WHERE r.id = approvals.run_id
+                           AND r.status IN ('queued','running','waiting_approval'))",
             params![id, Utc::now().to_rfc3339(), serde_json::to_string(answer)?],
         ).map_err(storage_error)?;
         Ok(affected > 0)
@@ -731,7 +812,9 @@ impl Storage {
                 "SELECT id, run_id, tool_call_id, tool_name, arguments, status, created_at,
                         resolved_at
                  FROM approvals
-                 WHERE run_id = ?1 AND status = 'pending'
+                 WHERE run_id = ?1 AND status = 'pending' AND EXISTS (
+                     SELECT 1 FROM runs r WHERE r.id = approvals.run_id
+                     AND r.status IN ('queued','running','waiting_approval'))
                  ORDER BY created_at ASC",
             )
             .map_err(storage_error)?;

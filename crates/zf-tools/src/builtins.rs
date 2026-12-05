@@ -1,4 +1,9 @@
-use std::{process::Stdio, time::Duration};
+use std::{
+    io::Write,
+    process::Stdio,
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -6,7 +11,14 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use zf_core::{DangerLevel, Error, Result, ToolDefinition};
 
-use crate::{resolve_workspace_path, Tool, ToolContext};
+use crate::{resolve_workspace_path, workspace_files::read_text, Tool, ToolContext};
+
+fn lock_file_writes() -> Result<MutexGuard<'static, ()>> {
+    static FILE_WRITES: Mutex<()> = Mutex::new(());
+    FILE_WRITES
+        .lock()
+        .map_err(|_| Error::Tool("file write lock unavailable".into()))
+}
 
 pub struct CompleteTaskTool;
 
@@ -82,36 +94,26 @@ impl Tool for ListDirTool {
     }
 }
 
-pub struct ReadFileTool;
+pub const VISUAL_GUIDE: &str = "visual_guide";
+pub struct VisualGuideTool;
 
 #[async_trait]
-impl Tool for ReadFileTool {
+impl Tool for VisualGuideTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "fs.read".into(),
-            description: "Read a UTF-8 text file inside the workspace.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Workspace-relative file path"}
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }),
+            name: VISUAL_GUIDE.into(),
+            description: "Return the design and safety guide for a dsh-visual SVG reply fence."
+                .into(),
+            parameters: json!({"type":"object","properties":{},"additionalProperties":false}),
             danger_level: DangerLevel::Read,
             requires_approval: false,
         }
     }
 
-    async fn execute(&self, context: &ToolContext, arguments: Value) -> Result<Value> {
-        let path = required_string(&arguments, "path")?;
-        let file = resolve_workspace_path(context, path, false)?;
-        let metadata = std::fs::metadata(&file).map_err(Error::Io)?;
-        if metadata.len() > 2 * 1024 * 1024 {
-            return Err(Error::Tool("file exceeds 2 MiB read limit".into()));
-        }
-        let content = std::fs::read_to_string(&file).map_err(Error::Io)?;
-        Ok(json!({"path": path, "content": content, "bytes": metadata.len()}))
+    async fn execute(&self, _context: &ToolContext, _arguments: Value) -> Result<Value> {
+        Ok(json!(include_str!(
+            "../../../components/dsh-visual-output/guide.txt"
+        )))
     }
 }
 
@@ -139,6 +141,7 @@ impl Tool for WriteFileTool {
 
     async fn execute(&self, context: &ToolContext, arguments: Value) -> Result<Value> {
         let path = required_string(&arguments, "path")?;
+        let _guard = lock_file_writes()?;
         let change = prepare_write(context, path, &arguments)?;
         std::fs::write(&change.file, change.after.as_bytes()).map_err(Error::Io)?;
         Ok(json!({
@@ -149,6 +152,143 @@ impl Tool for WriteFileTool {
             "diff_truncated": change.diff_truncated,
         }))
     }
+}
+
+pub struct EditFileTool;
+
+#[async_trait]
+impl Tool for EditFileTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "fs.edit".into(),
+            description: "Replace exact text in an existing file. The match must be unique by default. Read the file first and pass its source_hash. Requires approval.".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{
+                    "path":{"type":"string","description":"Workspace-relative file path"},
+                    "old_string":{"type":"string","description":"Exact, non-empty text to replace, including context needed to make it unique"},
+                    "new_string":{"type":"string","description":"Replacement text, which can be empty"},
+                    "replace_all":{"type":"boolean","description":"Replace every exact occurrence instead of requiring one unique match","default":false},
+                    "source_hash":{"type":"string","description":"source_hash from fs.read to reject changes made since that read"}
+                },
+                "required":["path","old_string","new_string"],
+                "additionalProperties":false
+            }),
+            danger_level: DangerLevel::Write,
+            requires_approval: true,
+        }
+    }
+
+    async fn execute(&self, context: &ToolContext, arguments: Value) -> Result<Value> {
+        let path = required_string(&arguments, "path")?;
+        let _guard = lock_file_writes()?;
+        let change = prepare_edit(context, path, &arguments)?;
+        let parent = change
+            .file
+            .parent()
+            .ok_or_else(|| Error::InvalidRequest("file has no parent".into()))?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(Error::Io)?;
+        staged
+            .write_all(change.after.as_bytes())
+            .map_err(Error::Io)?;
+        staged.as_file().sync_all().map_err(Error::Io)?;
+        let current = resolve_workspace_path(context, path, false)?;
+        if current != change.file || read_text(&current, 2 * 1024 * 1024)? != change.source.text {
+            return Err(Error::PolicyDenied(
+                "file changed during the edit; read it and review a new diff".into(),
+            ));
+        }
+        staged
+            .as_file()
+            .set_permissions(current.metadata().map_err(Error::Io)?.permissions())
+            .map_err(Error::Io)?;
+        staged
+            .persist(&current)
+            .map_err(|error| Error::Io(error.error))?;
+        Ok(json!({
+            "path": path, "bytes": change.after.len(), "written": true,
+            "diff": change.diff, "diff_truncated": change.diff_truncated
+        }))
+    }
+}
+
+fn prepare_edit(context: &ToolContext, path: &str, arguments: &Value) -> Result<FileChange> {
+    let old = required_string(arguments, "old_string")?;
+    let new = required_string(arguments, "new_string")?;
+    if old.is_empty()
+        || old == new
+        || old.len() > 1024 * 1024
+        || new.len() > 1024 * 1024
+        || old.contains('\0')
+        || new.contains('\0')
+    {
+        return Err(Error::InvalidRequest(
+            "edit requires distinct text up to 1 MiB and non-empty old_string".into(),
+        ));
+    }
+    let replace_all = match arguments.get("replace_all") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| Error::InvalidRequest("replace_all must be a boolean".into()))?,
+    };
+    let file = resolve_workspace_path(context, path, false)?;
+    let source = Source {
+        text: read_text(&file, 2 * 1024 * 1024)?,
+        exists: true,
+    };
+    check_expected_state(arguments, &source)?;
+    if let Some(expected) = arguments.get("source_hash") {
+        if expected.as_str() != Some(sha256(source.text.as_bytes()).as_str()) {
+            return Err(Error::PolicyDenied(
+                "file no longer matches source_hash; read it again before editing".into(),
+            ));
+        }
+    }
+    // The read window shows numbered lines. The model may supply LF for a CRLF file.
+    let crlf = source.text.contains("\r\n")
+        && source
+            .text
+            .match_indices('\n')
+            .all(|(index, _)| index > 0 && source.text.as_bytes()[index - 1] == b'\r');
+    let normalize = |text: &str| {
+        if crlf {
+            text.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            text.to_owned()
+        }
+    };
+    let old = normalize(old);
+    let new = normalize(new);
+    if old == new {
+        return Err(Error::InvalidRequest(
+            "the edit leaves the file unchanged".into(),
+        ));
+    }
+    let count = source.text.matches(&old).count();
+    if count == 0 {
+        return Err(Error::Tool(
+            "old_string was not found; read the relevant lines and retry with exact text".into(),
+        ));
+    }
+    if count != 1 && !replace_all {
+        return Err(Error::Tool(format!(
+            "old_string matches {count} places; give more context or explicitly set replace_all"
+        )));
+    }
+    let remaining = source.text.len() - count * old.len();
+    if remaining.saturating_add(count.saturating_mul(new.len())) > 2 * 1024 * 1024 {
+        return Err(Error::Tool("edited file would exceed 2 MiB".into()));
+    }
+    let after = source.text.replace(&old, &new);
+    let (diff, diff_truncated) = unified_diff(path, &source.text, &after, context.max_output_chars);
+    Ok(FileChange {
+        file,
+        source,
+        after,
+        diff,
+        diff_truncated,
+    })
 }
 
 pub struct PatchPreviewTool;
@@ -186,6 +326,7 @@ impl Tool for ApplyPatchTool {
 
     async fn execute(&self, context: &ToolContext, arguments: Value) -> Result<Value> {
         let path = required_string(&arguments, "path")?;
+        let _guard = lock_file_writes()?;
         let change = prepare_patch(context, path, &arguments)?;
         std::fs::write(&change.file, change.after.as_bytes()).map_err(Error::Io)?;
         Ok(json!({
@@ -321,6 +462,7 @@ pub fn approval_preview(
 ) -> Result<Option<Value>> {
     let prepare: fn(&ToolContext, &str, &Value) -> Result<FileChange> = match name {
         "fs.write" => prepare_write,
+        "fs.edit" => prepare_edit,
         "fs.patch.apply" => prepare_patch,
         _ => return Ok(None),
     };
@@ -764,6 +906,60 @@ mod tests {
             ..Default::default()
         };
         ToolContext::from_config(&policy, &runtime).unwrap()
+    }
+
+    #[tokio::test]
+    async fn exact_edit_preserves_crlf_and_requires_a_current_approved_unique_match() {
+        let root = tempfile::tempdir().unwrap();
+        let context = context(root.path(), true, false, 24_000);
+        let path = root.path().join("notes.txt");
+        let original = "title\r\nold\r\nend\r\nold\r\n";
+        std::fs::write(&path, original).unwrap();
+        let mut call = zf_core::ToolCall {
+            id: "edit".into(),
+            name: "fs.edit".into(),
+            arguments: json!({"path":"notes.txt","old_string":"old","new_string":"new"}),
+        };
+        let tools = crate::ToolRegistry::with_builtins();
+        assert!(matches!(
+            tools.execute(&context, &call, false).await,
+            Err(Error::ApprovalRequired(_))
+        ));
+        assert!(approval_preview(&context, &call.name, &call.arguments)
+            .unwrap_err()
+            .to_string()
+            .contains("matches 2"));
+        call.arguments["old_string"] = json!("title\nold");
+        call.arguments["new_string"] = json!("title\nnew");
+        call.arguments["source_hash"] = json!(sha256(original.as_bytes()));
+        let approval = approval_preview(&context, &call.name, &call.arguments)
+            .unwrap()
+            .unwrap();
+        assert!(approval["diff"].as_str().unwrap().contains("+new"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        call.arguments["_approval_source_hash"] = approval["source_hash"].clone();
+        call.arguments["_approval_source_exists"] = json!(true);
+        let mut disabled = context.clone();
+        disabled.allow_write = false;
+        assert!(matches!(
+            tools.execute(&disabled, &call, true).await,
+            Err(Error::PolicyDenied(_))
+        ));
+        std::fs::write(&path, original.replace("end", "changed externally")).unwrap();
+        assert!(matches!(
+            tools.execute(&context, &call, true).await,
+            Err(Error::PolicyDenied(_))
+        ));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("changed externally"));
+        std::fs::write(&path, original).unwrap();
+        let result = tools.execute(&context, &call, true).await.unwrap();
+        assert_eq!(result["written"], true);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "title\r\nnew\r\nend\r\nold\r\n"
+        );
     }
 
     #[tokio::test]

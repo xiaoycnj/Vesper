@@ -1,0 +1,5 @@
+AutoModelRouter derives from auto_router.py in AstraAgent at
+c74966f83ed35275aace67c11abc48fbaea52b32, authored by cnxiaoy.
+The rights holder dedicates this standalone extraction to the public domain
+under CC0 1.0. The original AstraAgent distribution remains under its original
+license. No provider registry, third-party code, or credentials are included.

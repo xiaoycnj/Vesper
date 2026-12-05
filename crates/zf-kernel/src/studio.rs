@@ -7,7 +7,12 @@ pub(crate) const IUI: &str = concat!(
     r#"{"title":"Review plan","blocks":[{"type":"checklist","title":"Check","items":[{"label":"Read the draft"}]},{"type":"table","title":"Schedule","columns":["Task","Date"],"rows":[["Review","Friday"]]}]}"#,
     "\n~~~\n",
     "Also supported: text blocks with text; choices blocks with items and label; metrics blocks with items and label/value. ",
-    "A card cannot approve tool calls or send messages automatically."
+    "A card cannot approve tool calls or send messages automatically.\n",
+    "For real numeric data use a dsh-ui fenced chart: ",
+    r#"{"type":"chart","kind":"line","title":"Latency","unit":"ms","categories":["A","B"],"series":[{"name":"Median","values":[25,19]}]}"#,
+    ". Kinds: bar, hbar, line and donut. Use dsh-ui metric, steps, compare or callout cards for structured summaries. ",
+    "For a diagram, first call visual_guide and then write a dsh-visual fence with a title in the info string ",
+    "and exactly one complete SVG using the guide's allowlist. Use standard iui for interactive checklist and choice cards."
 );
 
 pub(crate) const SKILLS: &[(&str, &str, &str, &str, &str)] = &[

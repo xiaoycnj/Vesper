@@ -4727,7 +4727,7 @@ dependencies = [
 
 [[package]]
 name = "zf-desktop"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4936,6 +4936,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "walkdir",
  "zf-core",
 ]
 

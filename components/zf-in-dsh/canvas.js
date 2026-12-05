@@ -244,7 +244,8 @@ const DICT_ZH = {
   'canvas.empty': '当前工作区里还没有会话。',
   'canvas.close': '关闭画布',
   'launcher.open': '打开画布',
-  'canvas.tooMany': '会话太多，先关掉一些再打开画布。',
+  'canvas.locate': '定位会话',
+  'canvas.noMatch': '没有匹配的会话',
   'card.expand': '展开',
   'card.hide': '从画布移除',
   'card.collapse': '收起',
@@ -325,7 +326,8 @@ const DICT_EN = {
   'canvas.empty': 'No sessions in the current workspace yet.',
   'canvas.close': 'Close canvas',
   'launcher.open': 'Open canvas',
-  'canvas.tooMany': 'Too many sessions — close some, then reopen the canvas.',
+  'canvas.locate': 'Find a session',
+  'canvas.noMatch': 'No matching sessions',
   'card.expand': 'Expand',
   'card.hide': 'Remove from canvas',
   'card.collapse': 'Collapse',
@@ -1767,14 +1769,18 @@ function startCardResize(cardEl, event, base, zoom, onEnd) {
 }
 
 /** 一张会话卡片。 */
-function SessionCard({ ctx, node, pos, t, expanded, size, zoom, gate, onToggle, onDragEnd, onDragLive, onResize, onArtifacts, onOpen, onHide }) {
+function SessionCard({ ctx, node, pos, t, expanded, size, zoom, gate, selected, initialDraft, onDraft, onToggle, onDragEnd, onDragLive, onResize, onArtifacts, onOpen, onHide }) {
   const row = node.row
   const cardRef = React.useRef(null)
   const bodyRef = React.useRef(null)
   const activityHost = React.useRef(null)
   const activityLine = React.useRef(null)
   const [live, setLive] = React.useState(null)
-  const [draft, setDraft] = React.useState('')
+  const [draft, setDraft] = React.useState(initialDraft ?? '')
+  const updateDraft = React.useCallback((value) => {
+    setDraft(value)
+    onDraft?.(row.id, value)
+  }, [onDraft, row.id])
   const [busy, setBusy] = React.useState(false)
   const [sendError, setSendError] = React.useState('')
   const isChild = row.parentId !== undefined
@@ -1873,19 +1879,19 @@ function SessionCard({ ctx, node, pos, t, expanded, size, zoom, gate, onToggle, 
     if (!binding) return
     setBusy(true)
     setSendError('')
-    setDraft('')
+    updateDraft('')
     const mode = live?.snapshot?.running ? 'steer' : 'queue'
     binding.session
       .prompt([{ type: 'text', text }], mode)
       .then((result) => {
-        if (result && result.ok === false) setDraft(text)
+        if (result && result.ok === false) updateDraft(text)
       })
       .catch(error => {
-        setDraft(text)
+        updateDraft(text)
         setSendError(String(error?.message ?? error))
       })
       .finally(() => setBusy(false))
-  }, [draft, busy, ctx, row.id, live?.snapshot?.running])
+  }, [draft, busy, ctx, row.id, live?.snapshot?.running, updateDraft])
 
   const statusColor = live?.error
     ? 'var(--dsw-alias-state-error-primary)'
@@ -1923,11 +1929,13 @@ function SessionCard({ ctx, node, pos, t, expanded, size, zoom, gate, onToggle, 
         transform: `translate3d(${pos.x}px, ${pos.y}px, 0)`,
       },
       'data-zf-session': row.id,
+      'data-canvas-selected': selected || undefined,
     },
     React.createElement(
       'header',
       {
         className: 'zf-card-head zf-drag-handle',
+        tabIndex: 0,
         onPointerDown: (event) =>
           cardRef.current &&
             startCardDrag(
@@ -2034,7 +2042,7 @@ function SessionCard({ ctx, node, pos, t, expanded, size, zoom, gate, onToggle, 
                 el.style.height = `${Math.min(line * 5, Math.max(line, el.scrollHeight))}px`
               },
               onChange: (event) => {
-                setDraft(event.target.value)
+                updateDraft(event.target.value)
                 const el = event.target
                 el.style.height = 'auto'
                 const line = 18
@@ -2202,7 +2210,7 @@ function FileBody({ entries, t }) {
  *
  * 拖动时把物理质点标记为 held（位置跟手），松手时由画布重锚定角度基准。
  */
-function ArtifactWindow({ item, pos, t, lines, physics, zoom, size, onDrop, onClose, onResize, onWake }) {
+function ArtifactWindow({ item, pos, t, lines, physics, zoom, size, selected, onDrop, onClose, onResize, onWake }) {
   const el = React.useRef(null)
   const width = size?.w ?? CARD.artifact.w
   const height = size?.h ?? CARD.artifact.h
@@ -2329,6 +2337,7 @@ function ArtifactWindow({ item, pos, t, lines, physics, zoom, size, onDrop, onCl
       className: `zf-artifact zf-artifact-${item.kind}`,
       // 供物理循环在同一帧内直接定位窗口 DOM（避免线与本体错位一帧）。
       'data-zf-art': item.id,
+      'data-canvas-selected': selected || undefined,
       style: {
         position: 'absolute',
         left: 0,
@@ -2340,7 +2349,7 @@ function ArtifactWindow({ item, pos, t, lines, physics, zoom, size, onDrop, onCl
     },
     React.createElement(
       'header',
-      { className: 'zf-artifact-head zf-drag-handle', onPointerDown: onHeadPointerDown },
+      { className: 'zf-artifact-head zf-drag-handle', tabIndex: 0, onPointerDown: onHeadPointerDown },
       React.createElement('span', { className: 'zf-artifact-kind' }, item.kind === 'file' ? t('window.file') : t('window.terminal')),
       React.createElement('code', { className: 'zf-artifact-path' }, item.title),
       React.createElement(
@@ -2574,7 +2583,32 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
   /** 手动打开的文件窗内容：{ [key]: { lines, state } }。 */
   const [manualFiles, setManualFiles] = React.useState({})
   const [dialogOpen, setDialogOpen] = React.useState(false)
+  const [selected, setSelected] = React.useState(() => new Set())
+  const [locatorQuery, setLocatorQuery] = React.useState('')
+  const [focusedCard, setFocusedCard] = React.useState(null)
+  const hiddenActivity = React.useRef(new Map())
+  const pastedDrafts = React.useRef(new Map())
+  const updatePastedDraft = React.useCallback((id, text) => {
+    if (text) pastedDrafts.current.set(id, text)
+    else pastedDrafts.current.delete(id)
+  }, [])
   const [frame, setFrame] = React.useState({ w: 1200, h: 800 })
+  const [renderView, setRenderView] = React.useState(view)
+  const renderViewRef = React.useRef(view)
+  const windowedRef = React.useRef(false)
+  const updateRenderView = React.useCallback((camera) => {
+    if (!windowedRef.current) return
+    const previous = renderViewRef.current
+    if (Math.hypot(camera.pan.x - previous.pan.x, camera.pan.y - previous.pan.y) < 200 &&
+        Math.abs(camera.zoom - previous.zoom) < 0.13) return
+    const next = { zoom: camera.zoom, pan: { ...camera.pan } }
+    renderViewRef.current = next
+    setRenderView(next)
+  }, [])
+  React.useEffect(() => {
+    renderViewRef.current = view
+    setRenderView(view)
+  }, [view])
   /**
    * 滚轮缩放期间的权威视图值。
    *
@@ -2987,6 +3021,7 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
         },
       }
       applyWorld()
+      updateRenderView(liveViewRef.current)
       markInteracting()
       // 停止滚动后一次性同步给 React（用于落盘与百分比显示）。
       window.clearTimeout(settleTimer)
@@ -2997,7 +3032,7 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
-  }, [])
+  }, [updateRenderView])
 
   // 自动展开运行中的会话，总数不超过上限。
   React.useEffect(() => {
@@ -3061,12 +3096,14 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
   }, [])
 
   const hideSession = React.useCallback((sessionId) => {
+    const row = list.byId[sessionId]
+    if (row) hiddenActivity.current.set(sessionId, row)
     setHidden((current) => {
       const next = new Set(current)
       next.add(sessionId)
       return next
     })
-  }, [])
+  }, [list])
 
   /**
    * 被移出的会话一旦有新活动就自动回到画布。
@@ -3079,9 +3116,13 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
     for (const id of hidden) {
       const row = list.byId[id]
       if (!row) continue
-      if (row.running || (row.retainedBy?.mainView ?? 0) > 0) revived.push(id)
+      const previous = hiddenActivity.current.get(id)
+      const resumed = row.running && (!previous?.running || row.lastActiveAt > previous.lastActiveAt)
+      const opened = (row.retainedBy?.mainView ?? 0) > (previous?.retainedBy?.mainView ?? 0)
+      if (resumed || opened) revived.push(id)
     }
     if (revived.length === 0) return
+    for (const id of revived) hiddenActivity.current.delete(id)
     setHidden((current) => {
       const next = new Set(current)
       for (const id of revived) next.delete(id)
@@ -3277,13 +3318,36 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
         .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0)),
     [artifacts, visibleSessionIds],
   )
-  const tooMany = layout.nodes.size > 80
+  const windowed = layout.nodes.size > 80
+  windowedRef.current = windowed
+  const drawnCards = React.useMemo(() => {
+    if (!windowed) return layout.nodes
+    const margin = 440
+    const { pan, zoom } = renderView
+    const left = (-pan.x - margin) / zoom
+    const top = (-pan.y - margin) / zoom
+    const right = (frame.w - pan.x + margin) / zoom
+    const bottom = (frame.h - pan.y + margin) / zoom
+    const visible = new Map()
+    for (const [id, node] of layout.nodes) {
+      const { x, y } = posOf(id, node)
+      const width = sized[id]?.w ?? node.w
+      if (node.row.running || expanded.has(id) || id === focusedCard ||
+          (x <= right && x + width >= left && y <= bottom && y + 42 >= top)) {
+        visible.set(id, node)
+      }
+    }
+    return visible
+  }, [windowed, layout, posOf, sized, expanded, focusedCard, renderView, frame])
+  const drawnArtifacts = React.useMemo(() => windowed
+    ? artifactItems.filter(item => !item.sessionId || drawnCards.has(item.sessionId))
+    : artifactItems, [windowed, artifactItems, drawnCards])
   // 产物列表变化后，物理世界需要知道有哪些窗口。
   React.useEffect(() => {
     // 与渲染用同一份（已过滤掉用户关闭的），否则黄金角序号会错位。
-    artifactItemsRef.current = artifactItems
+    artifactItemsRef.current = drawnArtifacts
     syncPhysicsRef.current?.()
-  }, [artifactItems])
+  }, [drawnArtifacts])
 
   /**
    * 同步物理世界：卡片/产物窗的尺寸、锚点，以及连线（含锚定角度）。
@@ -3297,7 +3361,7 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
     const world = physics.current
     const alive = new Set()
 
-    for (const [sessionId, node] of layout.nodes) {
+    for (const [sessionId, node] of drawnCards) {
       alive.add(`card:${sessionId}`)
       const body = world.body(`card:${sessionId}`, 'card')
       const safe = sanitizeSize(sized[sessionId], node.w, node.h)
@@ -3427,7 +3491,7 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
     // 新窗口/尺寸变化后必须重新唤醒：否则循环已休眠，碰撞解算结果没人渲染。
     world.wake()
     startPhysics()
-  }, [layout, sized, manual, expanded, startPhysics])
+  }, [drawnCards, sized, manual, expanded, startPhysics])
 
   syncPhysicsRef.current = syncPhysics
 
@@ -3617,7 +3681,7 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
   const openSession = React.useCallback(
     (sessionId) => {
       try {
-        ctx.get('uiWorkspace')?.openSession(sessionId)
+        ctx.get('uiWorkspace')?.openSession(sessionId, pastedDrafts.current.get(sessionId))
       } catch (error) {
         console.error('[zf-in-dsh] could not open session', error)
       }
@@ -3660,6 +3724,7 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
       // 只认画布空白区域或世界层本身，卡片自己处理拖动。
       if (event.target.closest?.('.zf-card, .zf-artifact')) return
       event.preventDefault()
+      if (selected.size) setSelected(new Set())
       const startX = event.clientX
       const startY = event.clientY
       /**
@@ -3685,6 +3750,7 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
          * 于是画面"跳回平移前的位置"——正是用户复现的那一步。
          */
         liveViewRef.current.pan = { x: pending.x, y: pending.y }
+        updateRenderView(liveViewRef.current)
         if (shell) {
           shell.classList.add('is-interacting')
           window.clearTimeout(interactionTimer)
@@ -3708,8 +3774,90 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
       window.addEventListener('pointermove', move)
       window.addEventListener('pointerup', up)
     },
-    [view.pan, view.zoom],
+    [view.pan, view.zoom, selected.size, updateRenderView],
   )
+
+  const canvasMenu = ctx.canvasMenu
+  function onSurfaceContextMenu(event) {
+    if (!canvasMenu || event.target.closest('button, input, textarea, .zf-dialog-mask, .zf-interaction')) return
+    const card = event.target.closest('.zf-card, .zf-artifact')
+    if (card && !event.target.closest('.zf-drag-handle')) return
+    const windows = [
+      ...[...layout.nodes.values()].map(({ row }) => ({ key: `card:${row.id}`, sessionId: row.id, title: row.displayTitle })),
+      ...artifactItems.map(item => ({ key: `art:${item.id}`, artifactId: item.id, title: item.title })),
+    ]
+    const selectAll = () => setSelected(new Set(windows.map(window => window.key)))
+    if (card) {
+      const key = card.dataset.zfSession ? `card:${card.dataset.zfSession}` : `art:${card.dataset.zfArt}`
+      const picked = windows.filter(window => selected.has(key) ? selected.has(window.key) : window.key === key)
+      if (!picked.length) return
+      canvasMenu.show(event, { selectAll,
+        copy: () => canvasMenu.copy(picked, picked.map(window => window.title)),
+        remove: () => {
+          for (const window of picked) {
+            if (window.sessionId) hideSession(window.sessionId)
+            else closeArtifact(artifacts[window.artifactId])
+          }
+          setSelected(new Set())
+        },
+      })
+      return
+    }
+
+    const surface = event.currentTarget
+    const bounds = surface.getBoundingClientRect()
+    const { pan, zoom } = liveViewRef.current
+    const at = { x: (event.clientX - bounds.left - pan.x) / zoom, y: (event.clientY - bounds.top - pan.y) / zoom }
+    async function create(text) {
+      const id = await canvasMenu.create()
+      if (!id || !surface.isConnected) return
+      if (text) {
+        pastedDrafts.current.set(id, text.slice(0, 16000))
+        setExpanded(current => new Set([...current, id]))
+      }
+      setManual(current => ({ ...current, [id]: at }))
+    }
+    async function paste() {
+      const { windows: copied, text } = await canvasMenu.read()
+      if (!surface.isConnected) return
+      if (!copied) {
+        if (text?.trim()) await create(text)
+        return
+      }
+      // Only restore windows belonging to the active workspace and account roster.
+      const sessions = new Set(rootIds)
+      const cards = new Set(), items = new Set()
+      for (const window of copied) {
+        if (window.sessionId && sessions.has(window.sessionId)) cards.add(window.sessionId)
+        const item = artifacts[window.artifactId]
+        if (item && (sessions.has(item.sessionId) || (item.manual && !item.sessionId))) {
+          items.add(item.id)
+          if (item.sessionId) cards.add(item.sessionId)
+        }
+      }
+      if (!cards.size && !items.size) throw canvasMenu.unavailable()
+      for (const id of cards) hiddenActivity.current.delete(id)
+      setHidden(current => new Set([...current].filter(id => !cards.has(id))))
+      const positions = [...cards].map((id, index) => [id, { x: at.x + index * 36, y: at.y + index * 52 }])
+      for (const [id, pos] of positions) dragEnd(id, pos)
+      setArtifacts(current => {
+        const restored = { ...current }
+        for (const id of items) if (restored[id]) restored[id] = { ...restored[id], closed: false }
+        return restored
+      })
+      setSelected(new Set([...cards].map(id => `card:${id}`).concat([...items].map(id => `art:${id}`))))
+    }
+    canvasMenu.show(event, { selectAll, empty: !windows.length, create: () => create(), paste })
+  }
+
+  const locatorTerm = locatorQuery.trim().toLocaleLowerCase()
+  const matches = locatorTerm ? [...layout.nodes.values()]
+    .filter(node => node.row.displayTitle?.toLocaleLowerCase().includes(locatorTerm)).slice(0, 8) : []
+  const goToCard = node => {
+    setFocusedCard(node.row.id)
+    setLocatorQuery('')
+    focusWindow(cardRenderPos(node.row.id, node))
+  }
 
   return React.createElement(
     'div',
@@ -3730,6 +3878,17 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
         { className: 'zf-hint' },
         `${layout.nodes.size} ${t('toolbar.windows')} · ${Math.round(view.zoom * 100)}%`,
       ),
+      windowed ? React.createElement('form', {
+        className: 'zf-locator', role: 'search',
+        onSubmit: event => { event.preventDefault(); if (matches[0]) goToCard(matches[0]) },
+        onKeyDown: event => { if (event.key === 'Escape') { event.stopPropagation(); setLocatorQuery('') } },
+      },
+      React.createElement('input', { type: 'search', value: locatorQuery, placeholder: t('canvas.locate'),
+        'aria-label': t('canvas.locate'), onChange: event => setLocatorQuery(event.target.value) }),
+      locatorTerm ? React.createElement('div', { className: 'zf-locator-results' }, matches.length
+        ? matches.map(node => React.createElement('button', { key: node.row.id, type: 'button',
+          onClick: () => goToCard(node) }, node.row.displayTitle))
+        : React.createElement('p', { className: 'zf-hint' }, t('canvas.noMatch'))) : null) : null,
       React.createElement('span', { className: 'zf-spacer' }),
       interactionWindows.length > 0 ? React.createElement('button', {
         type: 'button', className: 'zf-model-btn',
@@ -3740,7 +3899,11 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
       }, `${t('toolbar.pending')} · ${interactionWindows.length}`) : null,
       artifactItems.length > 0 ? React.createElement('button', {
         type: 'button', className: 'zf-model-btn',
-        onClick: () => focusWindow(artifactPos(artifactItems[artifactIndex.current++ % artifactItems.length])),
+        onClick: () => {
+          const item = artifactItems[artifactIndex.current++ % artifactItems.length]
+          setFocusedCard(item.sessionId)
+          focusWindow(artifactPos(item))
+        },
       }, `${t('toolbar.artifacts')} · ${artifactItems.length}`) : null,
       React.createElement(
         'button',
@@ -3804,10 +3967,9 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
         className: 'zf-surface',
         ref: surfaceRef,
         onPointerDown: onSurfacePointerDown,
+        onContextMenu: onSurfaceContextMenu,
       },
-      tooMany
-        ? React.createElement('p', { className: 'zf-hint zf-error' }, t('canvas.tooMany'))
-        : layout.nodes.size === 0 && artifactItems.length === 0
+      layout.nodes.size === 0 && artifactItems.length === 0
           ? React.createElement('p', { className: 'zf-hint' }, t('canvas.empty'))
           : React.createElement(
               'div',
@@ -3833,6 +3995,7 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
                      */
                     { className: 'zf-links', width: LINK_CANVAS, height: LINK_CANVAS },
                     layout.links.map((link, index) => {
+                      if (!drawnCards.has(link.fromId) || !drawnCards.has(link.toId)) return null
                       /**
                        * 父子连线必须读**物理坐标**。
                        *
@@ -3890,7 +4053,7 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
                     ),
                   )
                 : null,
-              [...layout.nodes.entries()].map(([sessionId, node]) =>
+              [...drawnCards.entries()].map(([sessionId, node]) =>
                 React.createElement(SessionCard, {
                   key: sessionId,
                   ctx,
@@ -3901,6 +4064,9 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
                   size: sized[sessionId],
                   zoom: view.zoom,
                   gate: artifactGate,
+                  selected: selected.has(`card:${sessionId}`),
+                  initialDraft: pastedDrafts.current.get(sessionId),
+                  onDraft: updatePastedDraft,
                   onToggle: toggle,
                   onDragEnd: dragEnd,
                   onDragLive: dragLive,
@@ -3930,7 +4096,7 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
                          缩放每帧变化，SVG 反复重建 → 线条持续闪烁。 */
                       style: { left: 0, top: 0 },
                     },
-                    artifactItems.map((item) => {
+                    drawnArtifacts.map((item) => {
                       const node = layout.nodes.get(item.sessionId)
                       if (!node) return null
                       // 端点必须取**物理位置**，否则线和窗口会脱节。
@@ -3998,7 +4164,7 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
                     }),
                   )
                 : null,
-              artifactItems.map((item) =>
+              drawnArtifacts.map((item) =>
                 React.createElement(ArtifactWindow, {
                   key: item.id,
                   item,
@@ -4008,6 +4174,7 @@ function CanvasSurface({ ctx, useSessions, useWorkspaces }) {
                   physics,
                   zoom: view.zoom,
                   size: artSized[item.id],
+                  selected: selected.has(`art:${item.id}`),
                   onDrop: handleArtifactDrop,
                   onClose: closeArtifact,
                   onResize: artResizeEnd,

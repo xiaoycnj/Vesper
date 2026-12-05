@@ -7,6 +7,7 @@ import { createPanels, getPref, setPref } from "./panels.js";
 import { createCommunity } from "./community.js";
 import { createProjectViews } from "./projects.js";
 import { createStudio } from "./studio.js";
+import { mountContextMenus } from "./context-menu.js";
 import { renderInteractive } from "./interactive.js";
 import { captureDraft, createStreamText, flyDraft } from "./message-motion.js";
 import { activityForEvent, createActivityLine } from "./run-activity.js";
@@ -539,6 +540,12 @@ function renderToolResult(payload) {
     return card;
   }
   if (!ok) card.dataset.failed = "true";
+  const fileLink = path => {
+    if (!desktop) return element("span", "", path);
+    const open = actionButton(path, "open-artifact", "text-button", "arrow");
+    open.dataset.path = path;
+    return open;
+  };
   if (result?.kind === "terminal") {
     const code = result.exit_code == null ? t("unknownExitCode") : `${t("exitCode")} ${result.exit_code}`;
     card.append(element("div", "tool-meta", `${code} · ${result.success ? t("commandSucceeded") : t("commandFailed")}`));
@@ -553,6 +560,24 @@ function renderToolResult(payload) {
       pre.textContent = text + (truncated ? `\n${t("outputTruncated")}` : "");
       card.append(pre);
     }
+  } else if (result?.kind === "file-read") {
+    card.append(fileLink(result.path));
+    const text = result.content.replace(/\r?\n$/, "");
+    const pre = element("pre", "tool-output");
+    if (result.line_count) pre.textContent = text.split(/\r?\n/).map((line, i) => `${result.offset + i} │ ${line}`).join("\n");
+    card.append(pre);
+    if (result.line_truncated) card.append(element("small", "tool-meta", t("outputTruncated")));
+    if (result.next_offset) card.append(element("small", "tool-meta", t("fileReadNext", { line: result.next_offset })));
+  } else if (result?.kind === "file-search") {
+    const rows = element("ul", "tool-file-matches");
+    for (const match of result.matches) {
+      const row = element("li");
+      row.append(fileLink(match.path));
+      if (match.line) row.append(element("code", "", ` ${match.line} │ ${match.text}`));
+      rows.append(row);
+    }
+    card.append(rows.childElementCount ? rows : element("span", "tool-meta", t("fileSearchEmpty")));
+    if (result.truncated) card.append(element("small", "tool-meta", t("outputTruncated")));
   } else if (result?.kind === "artifact" || result?.kind === "diff") {
     if (result.diff) card.append(element("pre", "tool-diff", result.diff + (result.diff_truncated ? `\n${t("outputTruncated")}` : "")));
     if (result.kind === "artifact" && result.path && desktop) {
@@ -1705,9 +1730,17 @@ const studio = createStudio({
     return session;
   },
 });
-const projectViews = createProjectViews({rpc,state,openDialog,field,desktop,viewSession:async id=>{
+const projectViews = createProjectViews({rpc,state,openDialog,field,desktop,runOptions,viewSession:async (id, runId)=>{
   studio.hide();
   await viewJobSession(id);
+  if (runId) {
+    const entry = ui.transcript.querySelector('[data-run="' + CSS.escape(runId) + '"]');
+    if (entry) {
+      entry.tabIndex = -1;
+      entry.focus({ preventScroll: true });
+      entry.scrollIntoView({ block: "nearest" });
+    }
+  }
 }});
 const panels = createPanels({
   rpc, state, desktop, ui, openDialog, field, formButtons, updateLocale, updateModel,
@@ -1884,6 +1917,21 @@ $("#composer").addEventListener("submit", event => {
 });
 
 observeChoices();
+mountContextMenus({
+  addToPrompt: (text, source) => {
+    source.closest("dialog[open]")?.close();
+    studio.hide();
+    const separator = ui.prompt.value ? "\n\n" : "";
+    const available = ui.prompt.maxLength - ui.prompt.value.length - separator.length;
+    if (available <= 0) return;
+    const insertion = text.slice(0, available).replace(/[\uD800-\uDBFF]$/, "");
+    ui.prompt.setRangeText(separator + insertion, ui.prompt.value.length, ui.prompt.value.length, "end");
+    rememberDraft();
+    updateControls();
+    ui.prompt.focus();
+  },
+  onError: error => openDialog(t("contextMenu"), element("p", "", error.message)),
+});
 applyLocale();
 ui.menu.setAttribute("aria-expanded", String(!mobile.matches));
 updateModel();

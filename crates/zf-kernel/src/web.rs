@@ -337,6 +337,31 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../../../ui/message-motion.js"),
     ),
     (
+        "/context-menu.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../ui/context-menu.js"),
+    ),
+    (
+        "/visual-output.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../ui/visual-output.js"),
+    ),
+    (
+        "/dsh-visual/normalize.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../components/dsh-visual-output/normalize.js"),
+    ),
+    (
+        "/dsh-visual/chart.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../components/dsh-visual-output/chart.js"),
+    ),
+    (
+        "/dsh-visual/cards.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../components/dsh-visual-output/cards.js"),
+    ),
+    (
         "/content.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../ui/content.js"),

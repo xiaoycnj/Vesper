@@ -1,6 +1,7 @@
 import { element, icon } from "./content.js";
 import { localeName, t } from "./i18n.js";
 import { createCanvasDashboard } from "./canvas-dashboard.js";
+import { copyCanvasWindows, readCanvasClipboard, showCanvasMenu } from "./context-menu.js";
 
 const button = (key, action, glyph, css = "text-button") => {
   const node = element("button", css);
@@ -26,8 +27,8 @@ export function createStudio({ desktop, rpc, state, openDialog, dialog, openSess
   } catch { /* new layout */ }
   layout.edges ??= [];
   layout.seenLegacy ??= [];
-  const dashboard = createCanvasDashboard({ container: board, rpc, state, openDialog, dialog, runOptions, models, onAssistantChanged,
-    openSession: async id => { hide(); await openSession(id); },
+  const dashboard = createCanvasDashboard({ container: board, rpc, state, openDialog, dialog, runOptions, models, onAssistantChanged, newChat,
+    openSession: async (id, draft) => { hide(); await openSession(id, draft); },
     getLayout: () => layout, original: show, hide,
   });
   let memberLibrary = [];
@@ -40,7 +41,7 @@ export function createStudio({ desktop, rpc, state, openDialog, dialog, openSess
   let images = [];
   let pendingPoll;
   let claim = null;
-  let lastBlank = null;
+  let selected = new Set();
   let imagePanel = null;
 
   function save() {
@@ -134,7 +135,7 @@ export function createStudio({ desktop, rpc, state, openDialog, dialog, openSess
       marker(bounds.x, bounds.y, bounds.viewWidth, bounds.viewHeight, "map-view"));
   }
 
-  function addNode(kind, ref, title, at = lastBlank, metadata = {}) {
+  function addNode(kind, ref, title, at = null, metadata = {}) {
     if (layout.nodes.length >= 400) { openDialog(t("canvas"), element("p", "", t("canvasFull"))); return; }
     snapshot();
     const anchorX = (-layout.x + 34) / layout.zoom;
@@ -149,9 +150,45 @@ export function createStudio({ desktop, rpc, state, openDialog, dialog, openSess
       }
     }
     layout.nodes.push({ id: crypto.randomUUID(), kind, ref, title, ...(at || fallback), ...metadata });
-    lastBlank = null;
     save();
     if (!panel.hidden) render();
+  }
+
+  function selectCards(ids) {
+    selected = new Set(ids);
+    for (const card of world.querySelectorAll(".canvas-card")) {
+      card.dataset.canvasSelected = selected.has(card.dataset.node);
+    }
+  }
+
+  function removeCards(ids) {
+    const removed = new Set(ids);
+    snapshot();
+    layout.nodes = layout.nodes.filter(node => !removed.has(node.id));
+    layout.edges = layout.edges.filter(edge => !removed.has(edge.from) && !removed.has(edge.to));
+    for (const id of ids) selected.delete(id);
+    save();
+    render();
+  }
+
+  async function pasteCards(at) {
+    const { windows, text } = await readCanvasClipboard("freeform");
+    if (panel.hidden) return;
+    if (!windows) {
+      if (text?.trim()) addNode("note", null, t("canvasNote"), at, { text: text.slice(0, 4000) });
+      return;
+    }
+    const { nodes, edges } = windows;
+    if (layout.nodes.length + nodes.length > 400) throw new Error(t("canvasFull"));
+    const ids = new Map(nodes.map(node => [node.id, crypto.randomUUID()]));
+    const left = Math.min(...nodes.map(node => node.x));
+    const top = Math.min(...nodes.map(node => node.y));
+    snapshot();
+    layout.nodes.push(...nodes.map(node => ({ ...node, id: ids.get(node.id), x: at.x + node.x - left, y: at.y + node.y - top })));
+    layout.edges.push(...edges.map(edge => ({ ...edge, id: crypto.randomUUID(), from: ids.get(edge.from), to: ids.get(edge.to) })));
+    selected = new Set(ids.values());
+    save();
+    render();
   }
 
   function pinSession() {
@@ -191,19 +228,15 @@ export function createStudio({ desktop, rpc, state, openDialog, dialog, openSess
     const card = element("article", "canvas-card");
     card.dataset.node = node.id;
     card.dataset.kind = node.kind;
+    card.dataset.canvasSelected = selected.has(node.id);
     card.style.width = widthOf(node) + "px";
     if (node.kind === "chat" && Number.isFinite(node.h) && !node.collapsed) card.style.minHeight = heightOf(node) + "px";
     if (node.collapsed) card.dataset.collapsed = "true";
     const head = element("header", "canvas-card-head");
+    head.tabIndex = 0;
     head.append(icon(node.kind === "image" ? "image" : node.kind === "note" ? "log" : "chat"),
       element("strong", "", node.title || t("new")),
-      button("canvasRemove", () => {
-        snapshot();
-        layout.nodes = layout.nodes.filter(item => item.id !== node.id);
-        layout.edges = layout.edges.filter(edge => edge.from !== node.id && edge.to !== node.id);
-        save();
-        render();
-      }, null));
+      button("canvasRemove", () => removeCards([node.id]), null));
     head.addEventListener("pointerdown", event => {
       if (event.button !== 0 || event.target.closest("button")) return;
       startMove(event, node, card);
@@ -319,7 +352,11 @@ export function createStudio({ desktop, rpc, state, openDialog, dialog, openSess
   }
 
   surface.addEventListener("pointerdown", event => {
-    if (event.button === 1 || (event.button === 0 && !event.target.closest(".canvas-card,.canvas-map,.canvas-kite-tag"))) startMove(event);
+    if (event.button === 0 && !event.target.closest(".canvas-card,.canvas-map,.canvas-kite-tag")) {
+      if (selected.size) selectCards([]);
+      surface.focus({ preventScroll: true });
+      startMove(event);
+    } else if (event.button === 1) startMove(event);
   });
   surface.addEventListener("pointermove", event => {
     if (!claim || claim.id !== event.pointerId) return;
@@ -362,11 +399,33 @@ export function createStudio({ desktop, rpc, state, openDialog, dialog, openSess
     const bounds = surface.getBoundingClientRect();
     zoom(Math.exp(-Math.max(-120, Math.min(120, event.deltaY)) * .004), event.clientX - bounds.left, event.clientY - bounds.top);
   }, { passive: false });
-  for (const type of ["dblclick", "contextmenu"]) surface.addEventListener(type, event => {
-    if (event.target.closest(".canvas-card")) return;
-    event.preventDefault();
-    lastBlank = canvasPoint(event);
-    createMenu();
+  const canvasControl = ".canvas-map, .canvas-kite-tag";
+  surface.addEventListener("dblclick", event => {
+    if (!event.target.closest(`.canvas-card, ${canvasControl}`)) createMenu(canvasPoint(event));
+  });
+  surface.addEventListener("contextmenu", event => {
+    if (event.target.closest(canvasControl)) return;
+    const card = event.target.closest(".canvas-card");
+    const selectAll = () => selectCards(layout.nodes.map(node => node.id));
+    const onError = error => openDialog(t("canvas"), element("p", "", error.message));
+    if (card) {
+      if (!event.target.closest(".canvas-card-head") || event.target.closest("button")) return;
+      const id = card.dataset.node;
+      const ids = selected.has(id) ? selected : new Set([id]);
+      showCanvasMenu(event, { selectAll, onError,
+        copy: () => {
+          const nodes = layout.nodes.filter(node => ids.has(node.id));
+          const edges = layout.edges.filter(edge => ids.has(edge.from) && ids.has(edge.to));
+          return copyCanvasWindows("freeform", structuredClone({ nodes, edges }), nodes.map(node => node.title));
+        },
+        remove: () => removeCards(ids),
+      });
+    } else {
+      const at = canvasPoint(event);
+      showCanvasMenu(event, { selectAll, onError, empty: !layout.nodes.length,
+        create: () => createMenu(at), settings: dashboard.showSettings, paste: () => pasteCards(at),
+      });
+    }
   });
   surface.addEventListener("keydown", event => {
     if (event.target !== surface) return;
@@ -386,15 +445,15 @@ export function createStudio({ desktop, rpc, state, openDialog, dialog, openSess
   });
   new ResizeObserver(() => { if (!panel.hidden) applyCamera(); }).observe(surface);
 
-  function createMenu() {
+  function createMenu(at = null) {
     const choices = element("div", "studio-choices");
     choices.append(
-      button("canvasNote", () => { close(); addNode("note", null, t("canvasNote")); }, "log"),
+      button("canvasNote", () => { close(); addNode("note", null, t("canvasNote"), at); }, "log"),
       button("new", async () => {
         close();
         try {
           const session = await newChat();
-          if (session) addNode("chat", session.id, session.title);
+          if (session) addNode("chat", session.id, session.title, at);
         } catch (error) { openDialog(t("canvas"), element("p", "", error.message)); }
       }, "chat"),
     );
@@ -560,7 +619,7 @@ export function createStudio({ desktop, rpc, state, openDialog, dialog, openSess
     openDialog(t("studioSkills"), list);
   }
 
-  document.querySelector("#canvas-add").addEventListener("click", () => { lastBlank = null; createMenu(); });
+  document.querySelector("#canvas-add").addEventListener("click", () => createMenu());
   const importFile = document.querySelector("#canvas-file");
   document.querySelector("#canvas-import").addEventListener("click", () => importFile.click());
   importFile.addEventListener("change", async () => {
@@ -828,7 +887,7 @@ export function createStudio({ desktop, rpc, state, openDialog, dialog, openSess
     useForm(form, submitButton("kiteDispatch"), async () => {
       const input = text.value.trim();
       if (!input) return;
-      const run = await rpc("collab.dispatch", { from: from.ref, to: to.ref, input });
+      const run = await rpc("collab.dispatch", { from: from.ref, to: to.ref, input, options: runOptions() });
       edge.run = run.id;
       save();
       await inspectConversation(to.ref);
@@ -846,7 +905,7 @@ export function createStudio({ desktop, rpc, state, openDialog, dialog, openSess
   document.querySelector("#canvas-board-new").addEventListener("click", async event => {
     const trigger = event.currentTarget;
     trigger.disabled = true;
-    try { const session = await newChat(); if (session) dashboard.reveal(session.id); }
+    try { await dashboard.createWindow(); }
     catch (error) { boardError(error); }
     finally { trigger.disabled = false; }
   });

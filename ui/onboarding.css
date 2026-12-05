@@ -228,6 +228,16 @@ html[data-motion="off"] :is(.setup-prism, .setup-rays, .setup-layout, .setup-cop
 .dashboard-list {margin-top:12px}
 .dashboard-list .setting-row {border-bottom:1px solid var(--line); min-height:42px; padding:4px 0}
 .dashboard-list .setting-row > :first-child {flex:1; justify-content:flex-start; text-align:left}
+.supervision .profile-stats { margin-top: 8px; }
+.supervision-row { display: grid; grid-template-columns: minmax(0,1fr) max-content minmax(0,auto);
+  gap: 12px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.supervision-row small { display: block; color: var(--muted); font-size: 12px; }
+.supervision-row[data-status="waiting_approval"] .supervision-status { color: var(--accent-ink); }
+.supervision-row:is([data-status="failed"],[data-status="timed_out"]) .supervision-status { color: var(--danger); }
+.supervision-members { max-height: 240px; overflow: auto; border: 1px solid var(--line); border-radius: 9px; padding: 8px 12px; margin: 10px 0; }
+.supervision-dispatch textarea { resize: vertical; }
+@media(max-width:520px) { .supervision-row { grid-template-columns: minmax(0,1fr) auto; }
+  .supervision-row > .setup-actions { grid-column: 1/-1; } }
 
 #status-dialog {
   position: fixed; width: min(548px, calc(100% - 30px)); border: 0;

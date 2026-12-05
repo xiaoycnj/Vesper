@@ -1,0 +1,50 @@
+# Visual guide
+
+Build every visual as one inline SVG. Coordinates are in the SVG viewBox, not CSS pixels.
+
+## Canvas
+- viewBox: "0 0 720 H", where H is between 240 and 720.
+- Safe area: x from 40 to 680. Anything outside is likely to be clipped or collide with the card edge.
+- Put a white background only if the drawing needs it; the card already has a white canvas.
+- Height should fit the content: a flow diagram usually needs 260-420, a UI sketch 360-560.
+
+## Color
+- Primary palette: #2563eb (blue), #0d9488 (teal), #d97706 (amber), #dc2626 (red), #7c3aed (violet), #0891b2 (cyan), #65a30d (lime), #db2777 (pink).
+- Neutral palette: #ffffff (surface), #f6f8fa (soft fill), #d0d7de (border), #1f2328 (text).
+- Use at most three primary colors in one visual. Use neutrals for everything structural.
+- Text is #1f2328; captions and secondary labels are #57606a.
+- Do not use CSS variables, currentColor, or external paint servers. Only hex/rgb/hsl literals, or a gradient defined in this SVG.
+
+## Typography
+- Three sizes only: 16 (title), 13 (body), 11 (caption).
+- Two weights only: 400 (regular) and 600 (semibold).
+- Line height 1.5. Keep one line of text under about 40 characters at 13px.
+- Set font-size on every <text>; do not rely on inheritance.
+- Write labels in the user's current language.
+
+## Spacing and strokes
+- Gap between nodes: at least 24. Card padding inside the canvas: 40.
+- Corner radius: 8 for boxes, 4 for small tags.
+- Stroke width: 1 for borders and connectors; 2 only for an emphasized path.
+- Connectors and arrows: stroke-linecap="round", stroke-linejoin="round".
+- Prefer a small arrowhead polygon at the end of a line over a marker definition.
+
+## Scenarios
+- diagram: flowcharts, architecture, pipelines, org charts. Boxes plus arrows, top-to-bottom or left-to-right.
+- mockup: interface sketches. Draw a simplified window or panel with rectangles and text; no real controls.
+- art: simple decorative illustration. Keep it small and secondary to the message.
+- interactive: not supported. There is no HTML, script, iframe, or event handling in this canvas.
+
+## Hard limits
+- One root <svg> with a viewBox. No HTML, Markdown, XML declaration, DOCTYPE, comment, CDATA, or processing instruction.
+- Allowed elements: svg, g, path, rect, circle, ellipse, line, polyline, polygon, text, tspan, defs, linearGradient, radialGradient, stop.
+- No style/class attributes, no href or xlink:href, no event attributes, no <style>, <use>, <image>, <script>, <foreignObject>, or animation elements.
+- Gradient ids must start with a letter and use only letters, digits, hyphens, or underscores, at most 32 characters. Reference them as fill="url(#id)".
+- Total SVG source at most 24 KB; at most 1500 nodes; text nodes at most 200 characters.
+- Keep the element count under about 120. A visual that needs more is usually two visuals.
+
+## Quality advice
+- Leave breathing room: do not let text touch a box edge; start text 16px inside a box.
+- Do not stack labels on top of each other or center everything; align to a left edge or a grid.
+- Prefer flat fills. Avoid drop shadows, blur, and layered gradients.
+- If a label is long, wrap it into two <tspan> lines instead of shrinking the font.

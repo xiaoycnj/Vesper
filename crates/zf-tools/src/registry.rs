@@ -60,6 +60,9 @@ impl ToolRegistry {
         registry.register(Arc::new(crate::CompleteTaskTool));
         registry.register(Arc::new(crate::ListDirTool));
         registry.register(Arc::new(crate::ReadFileTool));
+        registry.register(Arc::new(crate::SearchFilesTool));
+        registry.register(Arc::new(crate::EditFileTool));
+        registry.register(Arc::new(crate::VisualGuideTool));
         registry.register(Arc::new(crate::WriteFileTool));
         registry.register(Arc::new(crate::PatchPreviewTool));
         registry.register(Arc::new(crate::ApplyPatchTool));
@@ -99,7 +102,7 @@ impl ToolRegistry {
 
 fn authorize(definition: &ToolDefinition, context: &ToolContext, approved: bool) -> Result<()> {
     match definition.name.as_str() {
-        "fs.write" | "fs.patch.apply" if !context.allow_write => {
+        "fs.write" | "fs.edit" | "fs.patch.apply" if !context.allow_write => {
             return Err(Error::PolicyDenied("file writes are disabled".into()));
         }
         "process.exec" if !context.allow_shell => {

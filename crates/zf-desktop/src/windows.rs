@@ -211,6 +211,7 @@ fn open(args: Args) -> Result<()> {
             ""
         })
         .with_clipboard(true)
+        .with_default_context_menus(false)
         .with_general_autofill_enabled(false)
         .with_navigation_handler(|url| {
             url.starts_with(URL) || url.starts_with("https://zf.workbench/") || url == "about:blank"
@@ -819,6 +820,8 @@ impl DesktopRpc {
         if !matches!(
             request.method.as_str(),
             "project.activity"
+                | "project.supervision"
+                | "project.review"
                 | "assistant.profile"
                 | "assistant.onboard"
                 | "assistant.onboard.dismiss"
@@ -850,6 +853,18 @@ impl DesktopRpc {
                     zf_kernel::assistant_profile_rpc(&storage, &request.method, params)
                 }
                 "project.activity" => storage.project_activity(),
+                "project.supervision" => {
+                    let sessions =
+                        serde_json::from_value::<Vec<String>>(params["sessions"].clone()).map_err(
+                            |_| zf_core::Error::InvalidRequest("invalid supervision scope".into()),
+                        )?;
+                    storage.project_supervision(&sessions)
+                }
+                "project.review" => {
+                    let verdict = params["verdict"].as_str().unwrap_or("");
+                    storage.review_team_run(id, verdict)?;
+                    Ok(json!({"saved":true}))
+                }
                 "canvas.snapshot" => storage.canvas_snapshot(),
                 "legacy.layout" => storage.legacy_layout(),
                 "legacy.history" => Ok(json!(storage.legacy_history(
