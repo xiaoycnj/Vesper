@@ -115,6 +115,10 @@ impl Sandbox {
         PackageStore::new(&self.config.storage.data_dir, &context.workspace_root)
     }
 
+    fn disabled(&self) -> bool {
+        zf_plugins::packages::safe_mode(&self.config.storage.data_dir)
+    }
+
     fn check(&self, context: &ToolContext, record: &InstalledPackage) -> Result<()> {
         let current = self.store(context).get(&record.info.id)?;
         if !current.is_some_and(|current| {
@@ -146,6 +150,11 @@ impl Sandbox {
         tool: Option<&str>,
         arguments: Value,
     ) -> Result<Value> {
+        if self.disabled() {
+            return Err(Error::PolicyDenied(
+                "plugins are disabled in safe mode".into(),
+            ));
+        }
         self.check(context, record)?;
         let bundle = runtime()?;
         let archive = self.store(context).archive(record)?;
@@ -192,9 +201,23 @@ impl Sandbox {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let mut child = cli
-            .spawn()
-            .map_err(|error| Error::Tool(format!("could not start Python sandbox: {error}")))?;
+        zf_plugins::recovery::RecoveryState::begin_plugin(
+            &self.config.storage.data_dir,
+            &record.info.id,
+        )?;
+        let mut child = match cli.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                zf_plugins::recovery::RecoveryState::finish_plugin(
+                    &self.config.storage.data_dir,
+                    &record.info.id,
+                    true,
+                )?;
+                return Err(Error::Tool(format!(
+                    "could not start Python sandbox: {error}"
+                )));
+            }
+        };
         let mut stdin = child
             .stdin
             .take()
@@ -260,6 +283,12 @@ impl Sandbox {
         };
         // Reap before the scratch directory is dropped, including on revocation.
         let _ = child.kill().await;
+        let plugin_fault = matches!(&active, Err(Error::Tool(_) | Error::Timeout));
+        zf_plugins::recovery::RecoveryState::finish_plugin(
+            &self.config.storage.data_dir,
+            &record.info.id,
+            plugin_fault,
+        )?;
         active
     }
 
@@ -520,6 +549,9 @@ fn public_ip(ip: IpAddr) -> bool {
 #[async_trait::async_trait]
 impl zf_kernel::PluginTools for Sandbox {
     async fn discover(&self) -> Vec<Arc<dyn Tool>> {
+        if self.disabled() {
+            return Vec::new();
+        }
         let Ok(context) = self.context() else {
             return Vec::new();
         };

@@ -15,7 +15,7 @@ import { activityForEvent, createActivityLine } from "./run-activity.js";
 const $ = selector => document.querySelector(selector);
 const ui = {
   workspace: $(".workspace"),
-  viewport: $("#viewport"), transcript: $("#transcript"), welcome: $("#welcome"),
+  viewport: $("#viewport"), transcript: $("#transcript"), welcome: $("#welcome"), latest: $("#jump-latest"),
   prompt: $("#prompt"), send: $("#send"), stop: $("#stop"),
   sessions: $("#sessions"), search: $("#search"), searchField: $(".search-field"),
   title: $("#current-title"), status: $("#connection-text"), kernel: $("#kernel-version"),
@@ -83,6 +83,7 @@ const state = {
   communityAccountId: null,
   chatGptAccountScope: null,
   communityLegacySelection: false,
+  pluginRecoveryDialog: false,
   assistantProfile: { name: null, pending: false, revision: -1 }, nameSetup: false,
   membership: readJson(membershipKey, {}), project: null, navigation: [null], navIndex: 0,
   skills: readJson("zf.astra.skills", []),
@@ -274,6 +275,10 @@ function updateTitle() {
 
 function updateControls() {
   renderConversationMode();
+  ui.prompt.style.height = "auto";
+  const promptHeight = Math.min(ui.prompt.scrollHeight, Math.min(window.innerHeight * .27, 215));
+  ui.prompt.style.height = promptHeight + "px";
+  ui.prompt.style.overflowY = ui.prompt.scrollHeight > promptHeight + 1 ? "auto" : "hidden";
   const active = state.runs.some(runActive);
   ui.send.hidden = active;
   const canSubmit = state.connection === "online" || (desktop && state.nameSetup && state.assistantProfile.pending);
@@ -281,6 +286,7 @@ function updateControls() {
   ui.prompt.placeholder = t(state.nameSetup ? "assistantNamePlaceholder" : "placeholder");
   ui.stop.hidden = !active;
   ui.stop.disabled = state.connection !== "online" || state.stopping;
+  updateLatestControl();
   for (const button of document.querySelectorAll("[data-action='new'], [data-action='session']")) {
     button.disabled = state.sending;
   }
@@ -467,6 +473,9 @@ function renderRun(run) {
     copy.dataset.id = run.id;
     actions.append(copy);
   }
+  const copyPrompt = actionButton(t("copyPrompt"), "copy-prompt", "text-button", "copy");
+  copyPrompt.dataset.id = run.id;
+  actions.append(copyPrompt);
   const events = actionButton(t("logs"), "events", "text-button", "log");
   events.dataset.id = run.id;
   actions.append(events);
@@ -517,6 +526,13 @@ function renderToolResult(payload) {
   const name = payload.name || t("toolResult");
   card.append(element("summary", "", `${name} · ${ok ? t("toolSucceeded") : t("toolFailed")}`));
   const result = payload.result;
+  if (ok && result?.kind === "plugin-draft" && desktop) {
+    card.append(element("p", "tool-meta", result.path));
+    const review = actionButton(t("pluginDraftReview"), "plugin-market", "text-button", "layers");
+    review.dataset.path = result.path;
+    card.append(review);
+    return card;
+  }
   if (ok && result?.kind === "image" && /^\/generated\/[\da-f-]{36}\.png$/i.test(result.src)) {
     const figure = element("figure", "chat-image-result");
     const trigger = element("button", "chat-image-preview");
@@ -594,6 +610,7 @@ function renderToolResult(payload) {
 function renderConversation(scrollToEnd = false) {
   ui.welcome.hidden = Boolean(state.selected);
   ui.transcript.hidden = !state.selected;
+  if (!state.selected) void refreshClientPluginSurface();
   renderAssistantGuide();
   if (!state.selected) {
     ui.viewport.scrollTop = 0;
@@ -614,6 +631,7 @@ function renderConversation(scrollToEnd = false) {
   nodes.push(...state.runs.map(renderRun));
   ui.transcript.replaceChildren(...nodes);
   if (scrollToEnd) ui.viewport.scrollTop = ui.viewport.scrollHeight;
+  updateLatestControl();
 }
 
 function renderLegacyMessage(message) {
@@ -711,11 +729,14 @@ async function refreshToolEvents(view, runs) {
   }));
   if (view !== state.view) return;
   let assistantRenamed = false;
+  let pluginFailed = false;
   for (const [runId, events] of results) {
     if (!events.length) continue;
     assistantRenamed ||= events.some(event => event.kind === "tool.finished" &&
       event.payload.name === "agent.name.ed" && event.payload.ok);
     const collected = state.toolEvents.get(runId) ?? [];
+    pluginFailed ||= events.some(event => event.kind === "tool.finished" &&
+      event.payload.ok === false && String(event.payload.name ?? "").startsWith("zplug_"));
     collected.push(...events.filter(event => event.kind === "tool.finished").map(event => ({ kind: event.kind, payload: event.payload })));
     state.toolEvents.set(runId, collected.slice(-100));
     state.eventCursors.set(runId, events[events.length - 1].seq);
@@ -733,10 +754,15 @@ async function refreshToolEvents(view, runs) {
     updateRunActivity(run, activity);
   }
   if (assistantRenamed) await refreshAssistantProfile().catch(() => {});
+  if (pluginFailed) void showPluginRecoveryDialog();
 }
 
 function atTranscriptEnd() {
   return ui.viewport.scrollHeight - ui.viewport.scrollTop - ui.viewport.clientHeight < 90;
+}
+
+function updateLatestControl() {
+  if (ui.latest) ui.latest.hidden = !state.selected || atTranscriptEnd();
 }
 
 async function watchProgress(run) {
@@ -800,6 +826,10 @@ async function poll() {
   if (!active.length || state.connection !== "online") return;
 
   try {
+    if (desktop) {
+      const recovery = await rpc("plugin.recovery.status").catch(() => null);
+      if (recovery?.pending && recovery.failures?.length) void showPluginRecoveryDialog();
+    }
     const updates = await Promise.all(active.map(run => rpc("run.get", { id: run.id })));
     if (view !== state.view) return;
     const previousApprovals = JSON.stringify([...state.approvals]);
@@ -980,6 +1010,43 @@ function openDialog(title, ...children) {
   ui.dialog.scrollTop = 0;
   return state.dialogVersion;
 }
+
+async function showPluginRecoveryDialog() {
+  if (!desktop || state.pluginRecoveryDialog || !$("#onboarding").hidden || ui.dialog.open) return;
+  const recovery = await rpc("plugin.recovery.status").catch(() => null);
+  if (!recovery?.pending || !recovery.failures?.length) return;
+  state.pluginRecoveryDialog = true;
+  const detail = element("p", "", t("pluginRecoveryDescription", { plugins: recovery.failures.join(", ") }));
+  const actions = element("div", "dialog-actions");
+  const later = actionButton(t("pluginRecoveryContinue"), "", "text-button");
+  const manage = actionButton(t("plugins"), "", "text-button");
+  const safe = actionButton(t("pluginRecoverySafeStart"), "", "danger-button");
+  const dismiss = async () => {
+    try { await rpc("plugin.recovery.dismiss"); ui.dialog.close(); }
+    catch (error) { detail.textContent = error.message; }
+    finally { state.pluginRecoveryDialog = false; }
+  };
+  later.addEventListener("click", dismiss);
+  manage.addEventListener("click", async () => {
+    await rpc("plugin.recovery.dismiss").catch(() => {});
+    state.pluginRecoveryDialog = false;
+    ui.dialog.close();
+    panels.settings("plugins");
+  });
+  safe.addEventListener("click", async () => {
+    safe.disabled = manage.disabled = later.disabled = true;
+    detail.textContent = t("pluginRecoveryConfirm");
+    try { await rpc("plugin.recovery.safeStart", { confirmed: true }); }
+    catch (error) {
+      detail.textContent = error.message;
+      safe.disabled = manage.disabled = later.disabled = false;
+    }
+  });
+  actions.append(later, manage, safe);
+  openDialog(t("pluginRecoveryTitle"), detail, actions);
+}
+
+ui.dialog.addEventListener("close", () => { void showPluginRecoveryDialog(); });
 
 const statusCards = {
   communityQuota: { title: "statusQuota", detail: "statusQuotaDetail", icon: "cpu", action: "accountBalance" },
@@ -1404,7 +1471,12 @@ async function connectDesktop(warm) {
   }
   state.chatGptAccountScope = nextScope;
   state.desktopInfo = await rpc("desktop.status");
-  if (state.desktopInfo.ready) await connect("", warm);
+  if (state.desktopInfo.ready) {
+    await connect("", warm);
+    const recovery = await rpc("plugin.recovery.status").catch(() => null);
+    if (recovery?.disabled) showNotice(t("pluginSafeModeActive"));
+    else if (recovery?.pending) void showPluginRecoveryDialog();
+  }
   else {
     state.health = state.workspaceInfo = null;
     updateModel();
@@ -1760,7 +1832,66 @@ const panels = createPanels({
     updateControls();
     ui.prompt.focus();
   },
+  startPluginAuthoring: async () => {
+    if (state.connection !== "online") throw new Error(t("configure"));
+    const prompt = t("pluginCreatePrompt");
+    let session = state.sessions.find(item => item.id === state.selected);
+    if (!session || session.metadata?.conversation_mode === "chat") {
+      const created = await rpc("session.create", {
+        title: t("pluginAuthoringSession"),
+        mode: "work",
+        metadata: { source: "plugin-authoring", project_id: state.project },
+      });
+      state.sessions.unshift(created);
+      renderSessions();
+      await selectSession(created.id);
+      ui.prompt.value = prompt;
+      updateControls();
+      ui.prompt.focus();
+      return;
+    }
+    ui.dialog.close();
+    ui.prompt.value = prompt;
+    updateControls();
+    ui.prompt.focus();
+  },
 });
+
+async function refreshClientPluginSurface() {
+  const root = $("#client-plugin-surface");
+  if (!desktop || !root || state.connection !== "online" || state.selected) {
+    if (root) root.hidden = true;
+    return;
+  }
+  try {
+    const extensions = await rpc("plugin.clientExtensions");
+    const accent = extensions.find(item => item.client?.accent)?.client.accent;
+    if (accent && /^#[\da-f]{6}$/i.test(accent)) ui.welcome.style.setProperty("--plugin-accent", accent);
+    else ui.welcome.style.removeProperty("--plugin-accent");
+    const blocks = [];
+    for (const plugin of extensions) {
+      for (const shortcut of plugin.client?.shortcuts ?? []) {
+        const button = element("button", "suggestion client-plugin-shortcut", shortcut.label);
+        button.type = "button";
+        button.addEventListener("click", () => {
+          ui.prompt.value = shortcut.prompt;
+          updateControls();
+          ui.prompt.focus();
+        });
+        blocks.push(button);
+      }
+      for (const panel of plugin.client?.panels ?? []) {
+        const article = element("article", "client-plugin-panel");
+        article.append(element("strong", "", panel.title), element("p", "", panel.body));
+        blocks.push(article);
+      }
+    }
+    root.replaceChildren(...blocks);
+    root.hidden = blocks.length === 0;
+  } catch {
+    root.hidden = true;
+  }
+}
 
 const handlers = {
   new: async () => {
@@ -1839,6 +1970,17 @@ const handlers = {
       showNotice(t("copied"));
     }
   },
+  "copy-prompt": async button => {
+    const run = state.runs.find(item => item.id === button.dataset.id);
+    if (run?.input) {
+      await navigator.clipboard.writeText(run.input);
+      showNotice(t("copied"));
+    }
+  },
+  "jump-latest": () => {
+    ui.viewport.scrollTo({top:ui.viewport.scrollHeight,behavior:getPref("motion",true) ? "smooth" : "instant"});
+    updateLatestControl();
+  },
   events: button => showEvents(button.dataset.id),
   "open-artifact": async button => {
     button.disabled = true;
@@ -1849,6 +1991,7 @@ const handlers = {
       ui.dialog.dataset.kind = "large";
     } finally { button.disabled = false; }
   },
+  "plugin-market": button => panels.openPluginMarket(button.dataset.path),
 };
 
 for (const node of document.querySelectorAll("[data-icon]")) drawIcon(node);
@@ -1902,6 +2045,7 @@ mobile.addEventListener("change", () => {
   ui.menu.setAttribute("aria-expanded", String(!mobile.matches && !$(".app").classList.contains("rail-collapsed")));
 });
 ui.search.addEventListener("input", renderSessions);
+ui.viewport.addEventListener("scroll", updateLatestControl, {passive:true});
 ui.prompt.addEventListener("input", updateControls);
 ui.prompt.addEventListener("keydown", event => {
   const control = event.ctrlKey || event.metaKey;
@@ -1964,6 +2108,27 @@ if (desktop) {
   const finishBoot = async () => {
     if (window.vesperResetPreferencesReady) {
       await rpc("desktop.reset.finish").catch(console.error);
+    }
+    const recovery = await rpc("plugin.recovery.status").catch(() => null);
+    if (recovery?.oobe_required && !recovery?.disabled) {
+      try {
+        const warning = element("p", "", t("pluginRecoveryDescription", { plugins: recovery.failures.join(", ") || t("plugins") }));
+        const actions = element("div", "dialog-actions");
+        const safe = actionButton(t("pluginRecoverySafeStart"), "", "danger-button");
+        const later = actionButton(t("pluginRecoveryContinue"), "", "text-button");
+        safe.addEventListener("click", async () => {
+          safe.disabled = later.disabled = true;
+          try { await rpc("plugin.recovery.safeStart", { confirmed: true }); }
+          catch (error) { warning.textContent = error.message; safe.disabled = later.disabled = false; }
+        });
+        later.addEventListener("click", async () => {
+          try { await rpc("plugin.recovery.dismiss"); }
+          finally { ui.dialog.close(); state.pluginRecoveryDialog = false; }
+        });
+        actions.append(later, safe);
+        state.pluginRecoveryDialog = true;
+        openDialog(t("pluginRecoveryTitle"), warning, actions);
+      } catch { /* OOBE remains available if the recovery notice fails to render. */ }
     }
     boot.hidden = true;
     void community.firstRun(async warm => {

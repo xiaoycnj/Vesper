@@ -21,6 +21,7 @@ const paths = {
   arrow: "M7 17 17 7M8 7h9v9",
   cpu: "M7 7h10v10H7zM10 10h4v4h-4zM9 4v3m6-3v3M9 17v3m6-3v3M4 9h3m-3 6h3m10-6h3m-3 6h3",
   up: "M12 19V5m-6 6 6-6 6 6",
+  down: "m6 9 6 6 6-6",
   stop: "M8 8h8v8H8z",
   lock: "M7 11h10a1 1 0 0 1 1 1v7H6v-7a1 1 0 0 1 1-1Zm2 0V8a3 3 0 0 1 6 0v3",
   key: "M15.5 3a5.5 5.5 0 0 0-4.95 7.9L3 18.5V21h3v-2h3v-2h2l2.1-2.6A5.5 5.5 0 1 0 15.5 3Zm2 4h.01",

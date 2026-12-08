@@ -118,6 +118,7 @@ export function createPanels(api) {
   let settingsTab = getPref("settingsTab", "general");
   let customTab = "templates";
   let memoryQuery = "";
+  let pluginMarketView = null;
 
   function current(version) {
     return state.dialogVersion === version && ui.dialog.open;
@@ -669,6 +670,7 @@ export function createPanels(api) {
 
   async function extensions(content, type) {
     const plugins = type === "plugin";
+    if (plugins) pluginMarketView = null;
     const help = element("p", "", t(plugins ? "pluginHelp" : "skillLibraryHelp"));
     const location = element("p", "panel-note");
     const search = textInput(t("search"), "search");
@@ -681,14 +683,38 @@ export function createPanels(api) {
     const list = element("div", "panel-list");
     content.append(help, location, actions, status, list);
     if (plugins && api.desktop) {
+      const author = button(t("pluginCreateFromAgent"), async () => {
+        try { await api.startPluginAuthoring(); }
+        catch (error) { status.textContent = error.message; }
+      }, "primary-button");
+      content.prepend(author);
+    }
+    if (plugins && api.desktop) {
+      const safe = await rpc("plugin.recovery.status").catch(() => null);
+      if (safe?.disabled) {
+        const resume = button(t("pluginResumeSystem"), async () => {
+          resume.disabled = true;
+          try {
+            await rpc("plugin.recovery.resume", { confirmed: true });
+            await load();
+            status.textContent = t("pluginResumeReady");
+          } catch (error) {
+            status.textContent = error.message;
+          } finally { resume.disabled = false; }
+        }, "primary-button");
+        content.prepend(element("p", "run-error", t("pluginSafeModeActive")), resume);
+      }
+    }
+    if (plugins && api.desktop) {
       const marketArea = element("section", "plugin-market");
       marketArea.hidden = true;
       const marketButton = button(t("marketOpen"), () => {
         marketArea.hidden = !marketArea.hidden;
         marketButton.setAttribute("aria-expanded", String(!marketArea.hidden));
-        if (!marketArea.hidden && !marketArea.hasChildNodes()) pluginMarket(marketArea, load);
+        if (!marketArea.hidden && !marketArea.hasChildNodes()) pluginMarketView = pluginMarket(marketArea, load);
       });
       marketButton.setAttribute("aria-expanded", "false");
+      marketButton.dataset.pluginMarketOpen = "true";
       content.prepend(marketButton, marketArea);
     }
     let items = [];
@@ -734,6 +760,23 @@ export function createPanels(api) {
           const native = !["codex", "zplug"].includes(manifest.type);
           card.append(element("p", "", native ? t("pluginNative") : t("pluginUnsupported") + " " + item.unsupported.join(" · ")));
           if (native && manifest.capabilities.length) card.append(element("p", "", manifest.capabilities.join(" · ")));
+        }
+        if (plugins && manifest.type === "zplug" && item.client) {
+          card.append(element("p", "panel-note", t("pluginClientExtension") + " · " +
+            t(manifest.client_enabled ? "enabled" : "disabled")));
+        }
+        if (plugins && manifest.type === "zplug" && api.desktop) {
+          const revoke = button(t("pluginRevokeAll"), async () => {
+            const control = revoke;
+            control.disabled = true;
+            try {
+              await rpc("plugin.market.revoke", { id: manifest.id, digest: manifest.digest, permission: "all" });
+              api.forgetSkills(item.skills.map(skill => skill.id));
+              await load();
+            } catch (error) { status.textContent = error.message; }
+            finally { control.disabled = false; }
+          });
+          card.append(revoke);
         }
         if (!plugins || item.manageable || (enabled && manifest.type === "codex")) {
           const control = button(t(enabled ? "extensionDisable" : "extensionEnable"), async () => {
@@ -786,6 +829,7 @@ export function createPanels(api) {
     const catalogue = { installed: [], offers: [] };
     let busy = false;
     let activeReview = null;
+    let selectedDraft = "";
 
     async function perform(action) {
       if (busy) return;
@@ -801,9 +845,33 @@ export function createPanels(api) {
       const data = await rpc("plugin.market.list");
       catalogue.installed = data.installed;
       catalogue.offers = data.offers;
+      catalogue.safeMode = Boolean(data.safe_mode);
+      upload.disabled = Boolean(data.safe_mode);
       location.textContent = t("marketFolder") + " " + data.root;
       status.textContent = data.errors.length ? t("marketInvalid") + " " + data.errors.join(" · ") : "";
       draw();
+      if (selectedDraft) {
+        const source = selectedDraft.split(/[\\/]/).pop();
+        const offer = catalogue.offers.find(item => item.source === source);
+        if (offer) {
+          selectedDraft = "";
+          await openReview(await rpc("plugin.market.preview", { source, digest: offer.package.info.digest }));
+        }
+      }
+    }
+
+    async function reviewDraft(path) {
+      if (!path || path.split(/[\\/]/).includes("..")) throw new Error(t("pluginDraftInvalid"));
+      selectedDraft = path;
+      const source = path.split(/[\\/]/).pop();
+      const offer = catalogue.offers.find(item => item.source === source);
+      if (offer) {
+        selectedDraft = "";
+        await openReview(await rpc("plugin.market.preview", { source, digest: offer.package.info.digest }));
+      } else {
+        status.textContent = t("pluginDraftWaiting");
+        await perform(load);
+      }
     }
 
     function draw() {
@@ -820,14 +888,28 @@ export function createPanels(api) {
         card.append(permissionList(item));
         const controls = element("div", "plugin-market-actions");
         if (item.python_configurable) {
-          controls.append(button(t("marketPythonConfigure"), () => perform(async () =>
-            openReview(await rpc("plugin.market.review", {id:info.id,action:"python"})))));
+          const configurePython = button(t("marketPythonConfigure"), () => perform(async () =>
+            openReview(await rpc("plugin.market.review", {id:info.id,action:"python"}))));
+          configurePython.disabled = catalogue.safeMode;
+          controls.append(configurePython);
           if (item.python_grants.register_tools) controls.append(button(t("marketPythonProbe"), () => perform(async () => {
             const tools = await rpc("plugin.market.probePython", {id:info.id});
             status.textContent = t("marketPythonTools") + " " + tools.map(tool => tool.name).join(" · ");
           })));
         }
-        if (skills.length) controls.append(button(t(allowed ? "marketRevoke" : "marketGrant"), () => perform(async () => {
+        if (item.info.client && !item.grant_client) {
+          const grantClient = button(t("pluginClientGrant"), () => perform(async () =>
+            openReview(await rpc("plugin.market.review", {id:info.id,action:"client"}))));
+          grantClient.disabled = catalogue.safeMode;
+          controls.append(grantClient);
+        }
+        if (item.info.client && item.grant_client) controls.append(button(t("pluginClientRevoke"), () => perform(async () => {
+          await rpc("plugin.market.revoke", {id:info.id,digest:info.digest,permission:"ui.mount"});
+          await load();
+          await refreshPlugins();
+        })));
+        if (skills.length) {
+          const skillPermission = button(t(allowed ? "marketRevoke" : "marketGrant"), () => perform(async () => {
           if (allowed) {
             await rpc("plugin.market.revoke", { id: info.id, digest: info.digest });
             api.forgetSkills(skills);
@@ -836,7 +918,10 @@ export function createPanels(api) {
           } else {
             await openReview(await rpc("plugin.market.review", { id:info.id, action:"grant" }));
           }
-        })));
+          }));
+          skillPermission.disabled = catalogue.safeMode && !allowed;
+          controls.append(skillPermission);
+        }
         controls.append(button(t("marketUninstall"), () => perform(async () =>
           openReview(await rpc("plugin.market.review", { id:info.id, action:"remove" })))));
         card.append(controls);
@@ -849,7 +934,7 @@ export function createPanels(api) {
         const same = current?.info.digest === info.digest;
         const action = button(t(same ? "marketInstalled" : current ? "marketUpdate" : "marketInstall"), () => perform(async () =>
           openReview(await rpc("plugin.market.preview", {source,digest:info.digest}))));
-        action.disabled = same;
+        action.disabled = same || catalogue.safeMode;
         card.append(action);
         return card;
       });
@@ -880,17 +965,54 @@ export function createPanels(api) {
       heading.tabIndex = -1;
       review.replaceChildren(heading, element("strong","",item.info.name),
         element("p", "", previous ? previous.version + " → " + item.info.version : item.info.version));
+      for (const skill of item.skill_previews ?? []) {
+        const preview = element("details", "plugin-skill-preview");
+        preview.append(element("summary", "", skill.name + " · " + skill.id));
+        if (skill.description) preview.append(element("p", "panel-note", skill.description));
+        review.append(preview);
+      }
+      if (item.client) {
+        review.append(element("p", "panel-note", t("pluginClientPreview")));
+        for (const shortcut of item.client.shortcuts ?? []) {
+          review.append(element("p", "", t("pluginClientShortcutPreview", {label:shortcut.label,prompt:shortcut.prompt})));
+        }
+        for (const panel of item.client.panels ?? []) {
+          review.append(element("p", "", t("pluginClientPanelPreview", {title:panel.title,body:panel.body})));
+        }
+      }
+      if (data.python_source_preview) {
+        review.append(element("p", "panel-note", t("marketPythonSource")));
+        review.append(element("pre", "plugin-source-preview", data.python_source_preview));
+      }
       const allow = element("input");
       allow.type = "checkbox";
+      const allowClient = element("input");
+      allowClient.type = "checkbox";
+      const updateGrant = () => {
+        confirm.disabled = kind === "grant" ? !allow.checked :
+          kind === "client" ? !allowClient.checked : false;
+      };
       let pythonControls;
       if (kind === "remove") {
         review.append(element("p", "", t("marketTrash")));
       } else {
         review.append(element("p", "", t("marketPermissionHeading")), permissionList(item));
         if (kind !== "grant") review.append(element("p", "", t("marketChecksum")));
-        if (item.skills.length && kind !== "python") {
+        if (item.skills.length && ["install", "update", "grant"].includes(kind)) {
           const consent = element("label", "plugin-consent");
-          consent.append(allow, element("span", "", t("marketConsent")));
+          const skillAllow = kind === "grant" ? null : element("input");
+          const checkbox = skillAllow ?? allow;
+          checkbox.type = "checkbox";
+          consent.append(checkbox, element("span", "", t("marketConsent")));
+          review.append(consent);
+          if (kind === "grant") allow.checked = false;
+          allow.checked = checkbox.checked;
+          checkbox.addEventListener("change", () => { allow.checked = checkbox.checked; updateGrant(); });
+        }
+        if (item.info.client && ["install", "update", "client"].includes(kind)) {
+          const consent = element("label", "plugin-consent");
+          allowClient.checked = false;
+          consent.append(allowClient, element("span", "", t("pluginClientConsent")));
           review.append(consent);
         }
         if (item.python_configurable && kind !== "grant") pythonControls = pythonPermissionFields(review, item, kind);
@@ -901,6 +1023,7 @@ export function createPanels(api) {
           await rpc("plugin.market.apply", {
             token,
             grant_skills:allow.checked,
+            ...(item.info.client && ["install", "update", "client"].includes(kind) ? {grant_client:allowClient.checked} : {}),
             ...(pythonControls ? {python_grants:pythonControls()} : {}),
           });
           api.forgetSkills(item.skills.concat(catalogue.installed.find(entry => entry.info.id === item.info.id)?.skills ?? []));
@@ -912,8 +1035,9 @@ export function createPanels(api) {
           refresh.focus();
         });
       });
-      confirm.disabled = kind === "grant";
-      allow.addEventListener("change", () => { confirm.disabled = kind === "grant" && !allow.checked; });
+      confirm.disabled = ["grant", "client"].includes(kind) && !(kind === "client" ? allowClient.checked : allow.checked);
+      allow.addEventListener("change", updateGrant);
+      allowClient.addEventListener("change", updateGrant);
       const cancel = button(t("marketCancel"), () => perform(async () => {
         await rpc("plugin.market.cancel", {token});
         activeReview = null;
@@ -942,8 +1066,10 @@ export function createPanels(api) {
         return input;
       }
       const register = choice("marketPythonRegister", current.register_tools);
-      const read = choice("marketPythonRead", current.file_read);
-      const write = choice("marketPythonWrite", current.file_write);
+      const supportsRead = item.permissions.some(permission => permission.id === "file.read" && permission.supported);
+      const supportsWrite = item.permissions.some(permission => permission.id === "file.write" && permission.supported);
+      const read = supportsRead ? choice("marketPythonRead", current.file_read) : null;
+      const write = supportsWrite ? choice("marketPythonWrite", current.file_write) : null;
       fields.append(element("p", "", t("marketPythonScope", {folder:"plugin-files/" + item.info.id.toLowerCase() + "/"})));
       const hosts = textInput("example.com", "text");
       const hasNetwork = item.permissions.some(permission => permission.id === "net.fetch" && permission.supported);
@@ -956,7 +1082,8 @@ export function createPanels(api) {
         network.addEventListener("change", update);
       }
       function update() {
-        read.disabled = write.disabled = !register.checked;
+        if (read) read.disabled = !register.checked;
+        if (write) write.disabled = !register.checked;
         if (network) network.disabled = !register.checked;
         hosts.disabled = !register.checked || !network?.checked;
       }
@@ -965,8 +1092,8 @@ export function createPanels(api) {
       review.append(fields);
       return () => ({
         register_tools:register.checked,
-        file_read:register.checked && read.checked,
-        file_write:register.checked && write.checked,
+        file_read:Boolean(register.checked && read?.checked),
+        file_write:Boolean(register.checked && write?.checked),
         network_hosts:register.checked && network?.checked ? hosts.value.split(/[,\s]+/).filter(Boolean) : [],
       });
     }
@@ -986,7 +1113,24 @@ export function createPanels(api) {
     });
     search.addEventListener("input", draw);
     void perform(load);
+    return { reviewDraft };
   }
 
-  return { settings, automations, customizations };
+  async function openPluginMarket(path) {
+    settings("plugins");
+    let button;
+    for (let attempt = 0; attempt < 40 && !button; attempt++) {
+      button = ui.dialogContent.querySelector("button[data-plugin-market-open]");
+      if (!button) await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    if (!button) return;
+    const marketArea = button.nextElementSibling;
+    if (marketArea?.hidden) button.click();
+    for (let attempt = 0; attempt < 40 && path && !pluginMarketView; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    if (path && pluginMarketView) await pluginMarketView.reviewDraft(path);
+  }
+
+  return { settings, automations, customizations, openPluginMarket };
 }

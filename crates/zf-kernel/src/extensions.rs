@@ -58,6 +58,7 @@ struct Catalog {
     skills: BTreeMap<String, Skill>,
     plugins: Vec<Plugin>,
     errors: Vec<String>,
+    safe_mode: bool,
 }
 
 fn safe_id(id: &str) -> bool {
@@ -243,6 +244,7 @@ fn read_plugin(
     directory: &Path,
     prefs: &Preferences,
     legacy_enabled: &[String],
+    safe_mode: bool,
 ) -> Result<Plugin> {
     let id = directory
         .file_name()
@@ -261,7 +263,7 @@ fn read_plugin(
         return Ok(Plugin {
             manifest: serde_json::to_value(native)?,
             directory: id.into(),
-            enabled: legacy_enabled.iter().any(|item| item == id),
+            enabled: !safe_mode && legacy_enabled.iter().any(|item| item == id),
             manageable: false,
             description: String::new(),
             unsupported: vec!["native"],
@@ -298,7 +300,7 @@ fn read_plugin(
         (spec.get(key).is_some() || directory.join(path).exists()).then_some(label)
     })
     .collect();
-    let enabled = prefs.enabled_plugins.contains(id);
+    let enabled = !safe_mode && prefs.enabled_plugins.contains(id);
     let mut skills = BTreeMap::new();
     for skill_path in skill_paths {
         let mut relative = PathBuf::new();
@@ -362,6 +364,7 @@ fn load_state(config: &Config) -> Result<Store> {
 impl Catalog {
     fn load(config: &Config) -> Result<Self> {
         let context = ToolContext::from_config(&config.policy, &config.runtime)?;
+        let safe_mode = zf_plugins::packages::safe_mode(&config.storage.data_dir);
         let preferences = load_state(config)?
             .remove(&context.workspace_root)
             .unwrap_or_default();
@@ -420,7 +423,13 @@ impl Catalog {
                 if directory.join("manifest.json").exists()
                     || directory.join(".codex-plugin/plugin.json").exists()
                 {
-                    match read_plugin(&context, &directory, &preferences, legacy_enabled) {
+                    match read_plugin(
+                        &context,
+                        &directory,
+                        &preferences,
+                        legacy_enabled,
+                        safe_mode,
+                    ) {
                         Ok(plugin) => plugins.push(plugin),
                         Err(_) => errors.push(id.into()),
                     }
@@ -445,7 +454,8 @@ impl Catalog {
                         .map(|(id, skill)| {
                             let id = format!("{}/{id}", info.id);
                             Skill {
-                                enabled: record.grant_skills
+                                enabled: !safe_mode
+                                    && record.grant_skills
                                     && preferences.skill_enabled.get(&id).copied().unwrap_or(true),
                                 id,
                                 zh: skill.name.clone(),
@@ -457,9 +467,9 @@ impl Catalog {
                         })
                         .collect();
                     plugins.push(Plugin {
-                        manifest: json!({"id": info.id, "name": info.name, "type": "zplug", "version": info.version, "capabilities": info.capabilities, "python_enabled":record.python_grants.register_tools}),
+                        manifest: json!({"id": info.id, "name": info.name, "type": "zplug", "version": info.version, "capabilities": info.capabilities, "python_enabled":record.python_grants.register_tools, "has_client":info.client.is_some(), "client_enabled":record.grant_client}),
                         directory: info.id,
-                        enabled: record.grant_skills,
+                        enabled: !safe_mode && (record.grant_skills || record.grant_client),
                         manageable: false,
                         description: info.description,
                         unsupported: Vec::new(),
@@ -475,6 +485,7 @@ impl Catalog {
             skills,
             plugins,
             errors,
+            safe_mode,
         })
     }
 
@@ -507,9 +518,10 @@ pub fn extensions_rpc(config: &Config, method: &str, params: Value) -> Result<Va
         }
         "plugin.list" => {
             return Ok(
-                json!({"root":catalog.context.workspace_root.join("plugins"),"entries":catalog.plugins,"errors":catalog.errors}),
+                json!({"root":catalog.context.workspace_root.join("plugins"),"entries":catalog.plugins,"errors":catalog.errors,"safe_mode":catalog.safe_mode}),
             )
         }
+        "plugin.clientExtensions" => return client_extensions(config),
         "skill.setEnabled" | "plugin.setEnabled" => {}
         _ => return Err(Error::MethodNotFound(method.into())),
     }
@@ -528,6 +540,11 @@ pub fn extensions_rpc(config: &Config, method: &str, params: Value) -> Result<Va
             .skill_enabled
             .insert(id.to_owned(), enabled);
     } else {
+        if enabled && catalog.safe_mode {
+            return Err(Error::PolicyDenied(
+                "plugins are disabled in safe mode".into(),
+            ));
+        }
         let plugin = catalog
             .plugins
             .iter()
@@ -552,6 +569,24 @@ pub fn extensions_rpc(config: &Config, method: &str, params: Value) -> Result<Va
     temporary.flush()?;
     temporary.persist(&path).map_err(|error| error.error)?;
     Ok(json!({"id":id, "enabled":enabled}))
+}
+
+fn client_extensions(config: &Config) -> Result<Value> {
+    if zf_plugins::packages::safe_mode(&config.storage.data_dir) {
+        return Ok(json!([]));
+    }
+    let context = ToolContext::from_config(&config.policy, &config.runtime)?;
+    let store = PackageStore::new(&config.storage.data_dir, &context.workspace_root);
+    let mut extensions = Vec::new();
+    for record in store.list()? {
+        if record.grant_client {
+            if let Some(client) = record.info.client {
+                extensions
+                    .push(json!({"id":record.info.id,"name":record.info.name,"client":client}));
+            }
+        }
+    }
+    Ok(json!(extensions))
 }
 
 pub(crate) fn load_for_run(

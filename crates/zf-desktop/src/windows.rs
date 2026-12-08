@@ -143,6 +143,14 @@ fn open(args: Args) -> Result<()> {
             activity.as_ref(),
         ))?;
     }
+    let mut plugin_recovery = zf_plugins::recovery::RecoveryState::load(&config.storage.data_dir)?;
+    if !plugin_recovery.active.is_empty() {
+        plugin_recovery
+            .failures
+            .extend(plugin_recovery.active.keys().cloned());
+        plugin_recovery.active.clear();
+        plugin_recovery.save(&config.storage.data_dir)?;
+    }
     let config = Config::load(&config_path)?;
     fs::create_dir_all(&profile)?;
     if let Some(path) = import {
@@ -369,6 +377,7 @@ async fn clear_settings(
         activity.reset().await?;
     }
     zf_plugins::packages::PackageStore::clear_all_permissions(data)?;
+    zf_plugins::packages::set_safe_mode(data, false)?;
     let database = data.join("kernel.db");
     if database.is_file() {
         zf_storage::Storage::open(database)?.reset_assistant_profile()?;
@@ -380,6 +389,7 @@ async fn clear_settings(
         "activity-report.json",
         "plugins.json",
         "extensions.json",
+        "plugin-recovery.json",
     ] {
         remove_if_present(&data.join(name))?;
     }
@@ -393,6 +403,14 @@ fn remove_if_present(path: &std::path::Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("Could not clear {}", path.display())),
     }
+}
+
+fn atomic_json(data_dir: &std::path::Path, name: &str, value: &Value) -> Result<()> {
+    ensure!(
+        zf_plugins::packages::safe_component(name),
+        "invalid recovery state filename"
+    );
+    crate::studio::atomic(&data_dir.join(name), &serde_json::to_vec(value)?)
 }
 
 struct DesktopRpc {
@@ -502,8 +520,16 @@ impl DesktopRpc {
         if request.jsonrpc != "2.0" {
             return rpc_error(id, "Expected JSON-RPC 2.0");
         }
-        if request.method == "desktop.reset" {
-            return match self.reset(&request.params).await {
+        if matches!(
+            request.method.as_str(),
+            "desktop.reset" | "plugin.recovery.safeStart"
+        ) {
+            let result = if request.method == "desktop.reset" {
+                self.reset(&request.params).await
+            } else {
+                self.plugin_safe_start(&request.params).await
+            };
+            return match result {
                 Ok(()) => json!({"jsonrpc":"2.0","id":id,"result":{"restarting":true}}),
                 Err(error) => rpc_error(id, error.to_string()),
             };
@@ -527,6 +553,44 @@ impl DesktopRpc {
                 }
                 match remove_if_present(&marker) {
                     Ok(()) => Some(json!({"cleared":true})),
+                    Err(error) => return rpc_error(id, error.to_string()),
+                }
+            }
+            "plugin.recovery.status" => {
+                match zf_plugins::recovery::RecoveryState::load(&self.config.storage.data_dir) {
+                    Ok(state) => Some(
+                        json!({"disabled":zf_plugins::packages::safe_mode(&self.config.storage.data_dir),"oobe_required":state.oobe_required,
+                        "pending":state.pending(),"failures":state.failures.iter().collect::<Vec<_>>()}),
+                    ),
+                    Err(error) => return rpc_error(id, error.to_string()),
+                }
+            }
+            "plugin.recovery.dismiss" => {
+                let mut state = match zf_plugins::recovery::RecoveryState::load(
+                    &self.config.storage.data_dir,
+                ) {
+                    Ok(state) => state,
+                    Err(error) => return rpc_error(id, error.to_string()),
+                };
+                state.failures.clear();
+                state.oobe_required = false;
+                match state.save(&self.config.storage.data_dir) {
+                    Ok(()) => Some(json!({"dismissed":true})),
+                    Err(error) => return rpc_error(id, error.to_string()),
+                }
+            }
+            "plugin.recovery.finishOobe" => {
+                let mut state = match zf_plugins::recovery::RecoveryState::load(
+                    &self.config.storage.data_dir,
+                ) {
+                    Ok(state) => state,
+                    Err(error) => return rpc_error(id, error.to_string()),
+                };
+                state.finish_oobe();
+                match state.save(&self.config.storage.data_dir).and_then(|()| {
+                    zf_plugins::packages::set_safe_mode(&self.config.storage.data_dir, true)
+                }) {
+                    Ok(()) => Some(json!({"ready":true})),
                     Err(error) => return rpc_error(id, error.to_string()),
                 }
             }
@@ -600,6 +664,23 @@ impl DesktopRpc {
                 None => rpc_error(id, "plugin ID is required"),
             };
         }
+        if request.method == "plugin.recovery.resume" {
+            if request.params["confirmed"] != true {
+                return rpc_error(id, "pluginRecoveryConfirm");
+            }
+            let result = (|| -> Result<()> {
+                let mut state =
+                    zf_plugins::recovery::RecoveryState::load(&self.config.storage.data_dir)?;
+                state.resume_plugins();
+                state.save(&self.config.storage.data_dir)?;
+                zf_plugins::packages::set_safe_mode(&self.config.storage.data_dir, false)?;
+                Ok(())
+            })();
+            return match result {
+                Ok(()) => json!({"jsonrpc":"2.0","id":id,"result":{"ready":true}}),
+                Err(error) => rpc_error(id, error.to_string()),
+            };
+        }
         if request.method.starts_with("plugin.market.") {
             return match self
                 .plugin_market
@@ -611,7 +692,12 @@ impl DesktopRpc {
         }
         if matches!(
             request.method.as_str(),
-            "skill.list" | "skill.info" | "skill.setEnabled" | "plugin.list" | "plugin.setEnabled"
+            "skill.list"
+                | "skill.info"
+                | "skill.setEnabled"
+                | "plugin.list"
+                | "plugin.setEnabled"
+                | "plugin.clientExtensions"
         ) {
             return match zf_kernel::extensions_rpc(&self.config, &request.method, request.params) {
                 Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
@@ -731,6 +817,48 @@ impl DesktopRpc {
         })
     }
 
+    async fn plugin_safe_start(&self, params: &Value) -> Result<()> {
+        ensure!(params["confirmed"] == true, "pluginRecoveryConfirm");
+        let proxy = self.proxy.as_ref().context("Could not restart Vesper")?;
+        let _gate = self.reset_gate.try_write().context("resetBusy")?;
+        ensure!(
+            !self.reset_requested.load(Ordering::Acquire),
+            "resetRestarting"
+        );
+        ensure!(
+            !self.kernel.lock().await.as_ref().is_some_and(|rpc| {
+                rpc.kernel().health()["active_runs"].as_u64().unwrap_or(0) > 0
+            }),
+            "resetActiveRuns"
+        );
+        let data = &self.config.storage.data_dir;
+        let mut recovery = zf_plugins::recovery::RecoveryState::load(data)?;
+        recovery.safe_start();
+        zf_plugins::packages::set_safe_mode(data, true)?;
+        recovery.save(data)?;
+        zf_plugins::packages::PackageStore::clear_all_permissions(data)?;
+        atomic_json(data, "plugins.json", &json!({"enabled":[]}))?;
+        let extensions = data.join("extensions.json");
+        if extensions.is_file() {
+            let mut state: Value = serde_json::from_slice(&fs::read(&extensions)?)?;
+            if let Some(workspaces) = state.as_object_mut() {
+                for preferences in workspaces.values_mut() {
+                    if let Some(preferences) = preferences.as_object_mut() {
+                        preferences.insert("enabled_plugins".into(), json!([]));
+                    }
+                }
+            }
+            crate::studio::atomic(&extensions, &serde_json::to_vec(&state)?)?;
+        }
+        *self.kernel.lock().await = None;
+        self.reset_requested.store(true, Ordering::Release);
+        proxy.send_event(DesktopEvent::Restart).map_err(|_| {
+            anyhow::anyhow!(
+                "Plugin permissions were disabled. Reopen Vesper to finish first-run setup."
+            )
+        })
+    }
+
     async fn account_request(&self, method: &str, params: Value) -> Result<Value> {
         let account = self.community.lock().await;
         let value = if method.starts_with("community.") {
@@ -799,7 +927,7 @@ impl DesktopRpc {
         } else if ready {
             let kernel = Kernel::from_registry(config, registry)?;
             kernel.set_image_tools(self.studio.clone());
-            kernel.set_plugin_tools(Arc::new(crate::plugin_sandbox::Sandbox::new(
+            kernel.set_plugin_tools(Arc::new(crate::plugin_market::DesktopPluginTools::new(
                 self.config.clone(),
             )));
             if let Some(legacy) = account.legacy_account_id().map_err(anyhow::Error::msg)? {

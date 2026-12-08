@@ -80,20 +80,25 @@
         </div>
       </header>
 
-      <div id="viewport" class="viewport" tabindex="0" data-i18n-label="view">
-        <section id="welcome" class="welcome lane" aria-labelledby="welcome-title">
-          <div class="welcome-mark" aria-hidden="true"><span>∞</span></div>
-          <h1 id="welcome-title" data-i18n="hello"></h1>
-          <p id="conversation-mode-detail"></p>
-          <div id="assistant-name-guide" class="assistant-name-guide" hidden></div>
-          <div class="suggestions" data-i18n-label="prompts">
-            <button class="suggestion" data-prompt="promptOrganize" data-work-only><span data-icon="layers"></span><span data-i18n="organize"></span></button>
-            <button class="suggestion" data-prompt="promptInspect" data-work-only><span data-icon="folder"></span><span data-i18n="inspect"></span></button>
-            <button class="suggestion" data-prompt="conversationSearchPrompt" data-chat-only><span data-icon="search"></span><span data-i18n="conversationSearch"></span></button>
-            <button class="suggestion" data-prompt="promptPlan"><span data-icon="checklist"></span><span data-i18n="plan"></span></button>
-          </div>
-        </section>
-        <section class="transcript lane" id="transcript" data-i18n-label="thread" hidden></section>
+      <div class="viewport-shell">
+        <div id="viewport" class="viewport" tabindex="0" data-i18n-label="view">
+          <section id="welcome" class="welcome lane" aria-labelledby="welcome-title">
+            <div class="welcome-mark" aria-hidden="true"><span>∞</span></div>
+            <h1 id="welcome-title" data-i18n="hello"></h1>
+            <p id="conversation-mode-detail"></p>
+            <div id="assistant-name-guide" class="assistant-name-guide" hidden></div>
+            <div class="suggestions" data-i18n-label="prompts">
+              <button class="suggestion" data-prompt="promptOrganize" data-work-only><span data-icon="layers"></span><span data-i18n="organize"></span></button>
+              <button class="suggestion" data-prompt="promptInspect" data-work-only><span data-icon="folder"></span><span data-i18n="inspect"></span></button>
+              <button class="suggestion" data-prompt="conversationSearchPrompt" data-chat-only><span data-icon="search"></span><span data-i18n="conversationSearch"></span></button>
+              <button class="suggestion" data-prompt="promptPlan"><span data-icon="checklist"></span><span data-i18n="plan"></span></button>
+            </div>
+            <section id="client-plugin-surface" class="client-plugin-surface" hidden aria-live="polite"></section>
+          </section>
+          <section class="transcript lane" id="transcript" data-i18n-label="thread" hidden></section>
+        </div>
+        <button class="jump-latest icon-button" id="jump-latest" type="button" data-action="jump-latest"
+          data-i18n-label="jumpLatest" data-i18n-title="jumpLatest" data-icon="down" hidden></button>
       </div>
 
       <section id="canvas-dashboard" class="canvas-dashboard" data-i18n-label="canvasOverview" hidden>

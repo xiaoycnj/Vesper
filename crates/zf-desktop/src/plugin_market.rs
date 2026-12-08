@@ -11,8 +11,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use zf_core::{Config, Error, Result};
 use zf_plugins::packages::{
-    bounded_bytes, digest, safe_component, valid_id, InstalledPackage, PackageInfo, PackageStore,
-    PackagedSkill, PythonGrants, MAX_PACKAGE_BYTES, PACKAGE_MUTATIONS, SKILL_PERMISSION,
+    bounded_bytes, digest, safe_component, valid_id, ClientExtension, InstalledPackage,
+    PackageInfo, PackageStore, PackagedSkill, PythonGrants, MAX_PACKAGE_BYTES, PACKAGE_MUTATIONS,
+    SKILL_PERMISSION,
 };
 
 const MAX_SKILL_BYTES: usize = 128 * 1024;
@@ -22,6 +23,8 @@ const MAX_PENDING: usize = 4;
 const PREVIEW_TTL: Duration = Duration::from_secs(600);
 const LEGACY_CAPS: &[&str] = &[
     "tool.register",
+    "file.read",
+    "file.write",
     "log.write",
     "plugin.manage",
     "net.fetch",
@@ -90,11 +93,250 @@ struct Manifest {
     entry: Option<LegacyEntry>,
     #[serde(default)]
     capabilities: BTreeSet<String>,
+    #[serde(default)]
+    client: Option<ClientExtension>,
 }
 
 #[derive(Deserialize)]
 struct LegacyEntry {
     py: String,
+}
+
+struct PluginDraftTool {
+    workspace: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl zf_tools::Tool for PluginDraftTool {
+    fn definition(&self) -> zf_core::ToolDefinition {
+        zf_core::ToolDefinition {
+            name: "plugin.create".into(),
+            description: "Create a .zplug plugin draft in plugins/market. Supports isolated Python tools, opt-in Skills, and declarative client shortcuts/panels. Only writes the draft; the user must review and approve every requested permission in the plugin marketplace before installation.".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{
+                    "id":{"type":"string","description":"ASCII plugin identifier, 1-64 characters"},
+                    "name":{"type":"string"},
+                    "description":{"type":"string"},
+                    "python_source":{"type":"string","description":"Optional Python source. Must define setup(ctx) and register tools with ctx.tool.register({name, description, exec}). Runs in the isolated WASI runtime."},
+                    "capabilities":{"type":"array","items":{"type":"string","enum":["tool.register","file.read","file.write","net.fetch"]},"uniqueItems":true},
+                    "skill":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"text":{"type":"string"}},"required":["id","name","description","text"],"additionalProperties":false},
+                    "client":{"type":"object","properties":{"accent":{"type":"string","pattern":"^#[0-9a-fA-F]{6}$"},"shortcuts":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"label":{"type":"string"},"prompt":{"type":"string"}},"required":["label","prompt"],"additionalProperties":false}},"panels":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title","body"],"additionalProperties":false}}},"additionalProperties":false}
+                },
+                "required":["id","name","description"],"additionalProperties":false
+            }),
+            danger_level: zf_core::DangerLevel::Write,
+            requires_approval: true,
+        }
+    }
+
+    async fn execute(&self, context: &zf_tools::ToolContext, arguments: Value) -> Result<Value> {
+        if !context.allow_write {
+            return Err(Error::PolicyDenied(
+                "plugin creation requires workspace write permission".into(),
+            ));
+        }
+        if context.workspace_root != self.workspace {
+            return Err(Error::PolicyDenied("plugin workspace changed".into()));
+        }
+        create_draft(&self.workspace, &arguments)
+    }
+}
+
+pub(crate) struct DesktopPluginTools {
+    sandbox: crate::plugin_sandbox::Sandbox,
+    draft: Option<PluginDraftTool>,
+    data_dir: PathBuf,
+}
+
+impl DesktopPluginTools {
+    pub fn new(config: Config) -> Self {
+        let data_dir = config.storage.data_dir.clone();
+        let draft = zf_tools::ToolContext::from_config(&config.policy, &config.runtime)
+            .ok()
+            .filter(|context| context.allow_write)
+            .map(|context| PluginDraftTool {
+                workspace: context.workspace_root,
+            });
+        Self {
+            sandbox: crate::plugin_sandbox::Sandbox::new(config),
+            draft,
+            data_dir,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl zf_kernel::PluginTools for DesktopPluginTools {
+    async fn discover(&self) -> Vec<std::sync::Arc<dyn zf_tools::Tool>> {
+        if zf_plugins::packages::safe_mode(&self.data_dir) {
+            return Vec::new();
+        }
+        let mut tools = zf_kernel::PluginTools::discover(&self.sandbox).await;
+        if let Some(draft) = &self.draft {
+            tools.push(std::sync::Arc::new(PluginDraftTool {
+                workspace: draft.workspace.clone(),
+            }));
+        }
+        tools
+    }
+}
+
+fn create_draft(workspace: &Path, params: &Value) -> Result<Value> {
+    let bytes = build_client_package(params)?;
+    let package = inspect(&bytes)?;
+    reject_local_conflict(workspace, &package.info.id)?;
+    let plugins = workspace.join("plugins");
+    ensure_plain_directory(&plugins, "workspace plugins directory must not be a link")?;
+    let root = plugins.join("market");
+    ensure_plain_directory(&root, "plugin market folder must not be a link")?;
+    let file = format!("{}.zplug", package.info.id.to_ascii_lowercase());
+    let target = root.join(&file);
+    if target.exists() {
+        return Err(invalid(
+            "plugin draft already exists; refusing to overwrite it",
+        ));
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(&root)?;
+    use std::io::Write;
+    temporary.write_all(&bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist_noclobber(&target)
+        .map_err(|error| error.error)?;
+    Ok(json!({
+        "kind":"plugin-draft",
+        "path":format!("plugins/market/{file}"),
+        "info":package.info.clone(),
+        "permissions":package.info.capabilities.clone(),
+        "has_client":package.info.client.is_some(),
+        "has_skill":!package.skills.is_empty()
+    }))
+}
+
+fn ensure_plain_directory(path: &Path, error: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && path.canonicalize()? == path =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(Error::PolicyDenied(error.into())),
+        Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(path)?;
+            let metadata = fs::symlink_metadata(path)?;
+            if !metadata.is_dir()
+                || metadata.file_type().is_symlink()
+                || path.canonicalize()? != path
+            {
+                return Err(Error::PolicyDenied(error.into()));
+            }
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn build_client_package(params: &Value) -> Result<Vec<u8>> {
+    let id = required(params, "id")?;
+    if !valid_id(id) {
+        return Err(invalid("invalid plugin ID"));
+    }
+    let name = required(params, "name")?;
+    let description = required(params, "description")?;
+    if name.trim().is_empty() || name.chars().count() > 120 || description.chars().count() > 400 {
+        return Err(invalid("plugin name or description exceeds its limit"));
+    }
+    let python_source = params
+        .get("python_source")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if python_source.len() > 64 * 1024 || python_source.contains('\0') {
+        return Err(invalid("Python source exceeds its limit"));
+    }
+    let capabilities = params
+        .get("capabilities")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let capabilities: BTreeSet<String> = serde_json::from_value(capabilities)?;
+    if capabilities.iter().any(|capability| {
+        !["tool.register", "file.read", "file.write", "net.fetch"].contains(&capability.as_str())
+    }) || (!python_source.is_empty() && !capabilities.contains("tool.register"))
+        || (capabilities.iter().any(|capability| {
+            matches!(
+                capability.as_str(),
+                "file.read" | "file.write" | "net.fetch"
+            )
+        }) && python_source.is_empty())
+    {
+        return Err(invalid(
+            "Python capabilities do not match the generated source",
+        ));
+    }
+    let client: Option<ClientExtension> = params
+        .get("client")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?;
+    if let Some(client) = &client {
+        client.validate()?;
+    }
+    let skill: Option<Value> = params.get("skill").cloned();
+    let mut entries = Vec::<(String, Vec<u8>)>::new();
+    let mut manifest = json!({
+        "spec":1,"id":id,"name":name,"version":"0.1.0","description":description,
+        "capabilities":capabilities,"client":client
+    });
+    if !python_source.is_empty() {
+        manifest["entry"] = json!({"py":"main.py"});
+        entries.push(("main.py".into(), python_source.as_bytes().to_vec()));
+    }
+    if let Some(skill) = skill.as_ref() {
+        let skill_id = required(skill, "id")?;
+        if !safe_component(skill_id) || skill_id.len() > 80 {
+            return Err(invalid("invalid Skill ID"));
+        }
+        let text = required(skill, "text")?;
+        if text.trim().is_empty() || text.len() > MAX_SKILL_BYTES {
+            return Err(invalid("Skill text is empty or exceeds its limit"));
+        }
+        let skill_name = required(skill, "name")?;
+        let skill_description = required(skill, "description")?;
+        let frontmatter = format!(
+            "---\nname: {}\ndescription: {}\n---\n\n{}",
+            skill_name, skill_description, text
+        );
+        entries.push((
+            format!("skills/{skill_id}/SKILL.md"),
+            frontmatter.into_bytes(),
+        ));
+    }
+    if python_source.is_empty() && skill.is_none() && client.is_none() {
+        return Err(invalid(
+            "plugin needs Python source, a Skill, or a client extension",
+        ));
+    }
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+    entries.push(("manifest.json".into(), manifest_bytes.clone()));
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for (path, contents) in entries {
+        writer
+            .start_file(path, options)
+            .map_err(|error| invalid(error.to_string()))?;
+        use std::io::Write;
+        writer.write_all(&contents)?;
+    }
+    let mut archive = writer
+        .finish()
+        .map_err(|error| invalid(error.to_string()))?
+        .into_inner();
+    let footer = json!({"format":"zplug@1","plugin":id,"sha256":digest(&archive),"manifest_sha256":digest(&manifest_bytes)});
+    archive.push(b'\n');
+    archive.extend_from_slice(footer.to_string().as_bytes());
+    Ok(archive)
 }
 
 fn invalid(reason: impl Into<String>) -> Error {
@@ -230,8 +472,11 @@ fn inspect(bytes: &[u8]) -> Result<InstalledPackage> {
         {
             return Err(invalid("zplug Python entry is missing or invalid"));
         }
-    } else if skills.is_empty() {
+    } else if skills.is_empty() && manifest.client.is_none() {
         return Err(invalid("zplug requires a Python entry or a packaged Skill"));
+    }
+    if let Some(client) = &manifest.client {
+        client.validate()?;
     }
     let name = manifest.name.unwrap_or_else(|| manifest.id.clone());
     Ok(InstalledPackage {
@@ -253,11 +498,13 @@ fn inspect(bytes: &[u8]) -> Result<InstalledPackage> {
             digest: digest(bytes),
             capabilities: manifest.capabilities.into_iter().collect(),
             python: manifest.entry.is_some(),
+            client: manifest.client,
         },
         skills,
         grant_skills: false,
         python_grants: PythonGrants::default(),
         python_epoch: String::new(),
+        grant_client: false,
     })
 }
 
@@ -299,6 +546,7 @@ enum Action {
         previous: Option<String>,
     },
     Grant,
+    Client,
     Python,
     Remove,
 }
@@ -350,11 +598,15 @@ fn details(package: &InstalledPackage) -> Value {
     json!({
         "info":package.info,
         "skills":package.skills.keys().map(|id| format!("{}/{id}", package.info.id)).collect::<Vec<_>>(),
+        "skill_previews":package.skills.iter().map(|(id,skill)| json!({"id":id,"name":skill.name,"description":skill.description})).collect::<Vec<_>>(),
         "grant_skills":package.grant_skills,
         "python_configurable":python,
         "python_grants":package.python_grants,
-        "permissions":package.info.capabilities.iter().map(|id| json!({"id":id,"supported":python && matches!(id.as_str(), "tool.register" | "net.fetch")}))
+        "grant_client":package.grant_client,
+        "client":package.info.client,
+        "permissions":package.info.capabilities.iter().map(|id| json!({"id":id,"supported":python && matches!(id.as_str(), "tool.register" | "file.read" | "file.write" | "net.fetch")}))
             .chain((!package.skills.is_empty()).then(|| json!({"id":SKILL_PERMISSION,"supported":true})))
+            .chain(package.info.client.as_ref().map(|_| json!({"id":"ui.mount","supported":true})))
             .collect::<Vec<_>>(),
     })
 }
@@ -416,11 +668,26 @@ impl PluginMarket {
             Action::Install { previous: None, .. } => "install",
             Action::Install { .. } => "update",
             Action::Grant => "grant",
+            Action::Client => "client",
             Action::Python => "python",
             Action::Remove => "remove",
         };
-        let result =
-            json!({"token":token,"kind":kind,"package":details(&package),"previous":previous});
+        let python_source_preview = match &action {
+            Action::Install { bytes, .. } if package.info.python => python_sources(bytes)
+                .ok()
+                .and_then(|(entry, sources)| sources.get(&entry).cloned())
+                .map(|source| {
+                    String::from_utf8_lossy(&source[..source.len().min(64 * 1024)]).into_owned()
+                }),
+            _ => None,
+        };
+        let result = json!({
+            "token":token,
+            "kind":kind,
+            "package":details(&package),
+            "previous":previous,
+            "python_source_preview":python_source_preview,
+        });
         pending.insert(
             token,
             Pending {
@@ -435,6 +702,7 @@ impl PluginMarket {
     pub fn dispatch(&self, config: &Config, method: &str, params: Value) -> Result<Value> {
         let workspace = workspace(config)?;
         let store = PackageStore::new(&config.storage.data_dir, &workspace);
+        let safe_mode = zf_plugins::packages::safe_mode(&config.storage.data_dir);
         match method {
             "plugin.market.list" => {
                 let mut offers = Vec::new();
@@ -461,9 +729,15 @@ impl PluginMarket {
                     "installed":store.list()?.iter().map(details).collect::<Vec<_>>(),
                     "offers":offers,
                     "errors":errors,
+                    "safe_mode":safe_mode,
                 }))
             }
             "plugin.market.preview" => {
+                if safe_mode {
+                    return Err(Error::PolicyDenied(
+                        "plugins are disabled in safe mode".into(),
+                    ));
+                }
                 let root =
                     catalog(&workspace)?.ok_or_else(|| invalid("market folder is missing"))?;
                 let source = required(&params, "source")?;
@@ -481,6 +755,9 @@ impl PluginMarket {
                     .ok_or_else(|| invalid("plugin is not installed"))?;
                 let action = match required(&params, "action")? {
                     "grant" if !package.skills.is_empty() && !package.grant_skills => Action::Grant,
+                    "client" if package.info.client.is_some() && !package.grant_client => {
+                        Action::Client
+                    }
                     "python"
                         if package.info.python
                             && package
@@ -498,11 +775,24 @@ impl PluginMarket {
             }
             "plugin.market.revoke" => {
                 let _guard = self.state.lock().unwrap();
-                store.set_grant(
-                    required(&params, "id")?,
-                    required(&params, "digest")?,
-                    false,
-                )?;
+                if params["permission"].as_str() == Some("ui.mount") {
+                    store.set_client_grant(
+                        required(&params, "id")?,
+                        required(&params, "digest")?,
+                        false,
+                    )?;
+                } else if params["permission"].as_str() == Some("all") {
+                    store.revoke_all_grants(
+                        required(&params, "id")?,
+                        required(&params, "digest")?,
+                    )?;
+                } else {
+                    store.set_grant(
+                        required(&params, "id")?,
+                        required(&params, "digest")?,
+                        false,
+                    )?;
+                }
                 Ok(json!({"saved":true}))
             }
             "plugin.market.cancel" => {
@@ -524,6 +814,11 @@ impl PluginMarket {
                 if Instant::now() >= expires {
                     return Err(invalid("plugin review expired"));
                 }
+                if safe_mode && !matches!(&action, Action::Remove) {
+                    return Err(Error::PolicyDenied(
+                        "plugins are disabled in safe mode".into(),
+                    ));
+                }
                 let grant = params["grant_skills"]
                     .as_bool()
                     .ok_or_else(|| invalid("explicit permission decision required"))?;
@@ -532,6 +827,20 @@ impl PluginMarket {
                         "this package does not provide a supported permission",
                     ));
                 }
+                let grant_client = match params.get("grant_client").and_then(Value::as_bool) {
+                    Some(value) => value,
+                    None if matches!(&action, Action::Grant | Action::Python) => {
+                        package.grant_client
+                    }
+                    None if matches!(&action, Action::Remove) => false,
+                    None if package.info.client.is_none() || matches!(&action, Action::Client) => {
+                        false
+                    }
+                    None => return Err(invalid("explicit client permission decision required")),
+                };
+                if grant_client && package.info.client.is_none() {
+                    return Err(invalid("this package does not provide client extensions"));
+                }
                 let id = &package.info.id;
                 let _mutations = PACKAGE_MUTATIONS.lock().unwrap();
                 let epoch = uuid::Uuid::new_v4().to_string();
@@ -539,6 +848,7 @@ impl PluginMarket {
                     Action::Install { bytes, previous } => {
                         reject_local_conflict(&workspace, id)?;
                         package.grant_skills = grant;
+                        package.grant_client = grant_client;
                         package.python_grants = parse_python_grants(&package, &params)?;
                         prepare_python_folder(&workspace, id, &package.python_grants)?;
                         package.python_epoch = epoch;
@@ -549,8 +859,21 @@ impl PluginMarket {
                         prepare_python_folder(&workspace, id, &grants)?;
                         store.set_python_grants(&package, grants, epoch)?;
                     }
-                    Action::Grant if grant => store.set_grant(id, &package.info.digest, true)?,
-                    Action::Grant => return Err(invalid("Skill permission was not granted")),
+                    Action::Grant if grant || grant_client => {
+                        if grant {
+                            store.set_grant(id, &package.info.digest, true)?;
+                        }
+                        if grant_client {
+                            store.set_client_grant(id, &package.info.digest, true)?;
+                        }
+                    }
+                    Action::Grant => return Err(invalid("no plugin permission was granted")),
+                    Action::Client => {
+                        if !grant_client {
+                            return Err(invalid("client extension permission was not granted"));
+                        }
+                        store.set_client_grant(id, &package.info.digest, true)?;
+                    }
                     Action::Remove => store.uninstall(id, &package.info.digest)?,
                 }
                 Ok(json!({"id":id,"saved":true}))
@@ -589,6 +912,13 @@ fn parse_python_grants(package: &InstalledPackage, params: &Value) -> Result<Pyt
         || (!grants.network_hosts.is_empty() && !supports("net.fetch"))
     {
         return Err(invalid("this package did not request network permission"));
+    }
+    if (grants.file_read && !supports("file.read"))
+        || (grants.file_write && !supports("file.write"))
+    {
+        return Err(invalid(
+            "this package did not request file access permission",
+        ));
     }
     for host in &mut grants.network_hosts {
         *host = host.trim().to_ascii_lowercase();
@@ -688,6 +1018,142 @@ mod tests {
         bytes.push(b'\n');
         bytes.extend(footer.to_string().as_bytes());
         bytes
+    }
+
+    fn client_package() -> Vec<u8> {
+        let manifest = json!({
+            "spec":1,
+            "id":"fixture.client",
+            "name":"Fixture Client",
+            "version":"1.0.0",
+            "description":"Client extension fixture",
+            "client":{"accent":"#2F7E73","shortcuts":[{"label":"Summarize","prompt":"Summarize"}],"panels":[]}
+        })
+        .to_string();
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file("manifest.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(manifest.as_bytes()).unwrap();
+        let mut archive = writer.finish().unwrap().into_inner();
+        let footer = json!({
+            "format":"zplug@1",
+            "plugin":"fixture.client",
+            "sha256":digest(&archive),
+            "manifest_sha256":digest(manifest.as_bytes())
+        });
+        archive.push(b'\n');
+        archive.extend_from_slice(footer.to_string().as_bytes());
+        archive
+    }
+
+    #[test]
+    fn agent_draft_builds_a_reviewable_client_plugin_without_overwriting() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let client = json!({
+            "accent":"#2F7E73",
+            "shortcuts":[{"label":"Summarize","prompt":"Summarize this workspace"}],
+            "panels":[{"title":"Workspace note","body":"Read-only text panel"}]
+        });
+        let params = json!({
+            "id":"fixture.client",
+            "name":"Fixture Client",
+            "description":"A client extension fixture",
+            "client":client
+        });
+        let created = create_draft(&workspace, &params).unwrap();
+        assert_eq!(created["kind"], "plugin-draft");
+        assert_eq!(created["path"], "plugins/market/fixture.client.zplug");
+        let target = workspace.join("plugins/market/fixture.client.zplug");
+        let bytes = fs::read(&target).unwrap();
+        let reviewed = inspect(&bytes).unwrap();
+        assert_eq!(
+            reviewed.info.client.unwrap().shortcuts[0].label,
+            "Summarize"
+        );
+        assert!(!reviewed.grant_client);
+        assert!(create_draft(&workspace, &params).is_err());
+        assert_eq!(fs::read(target).unwrap(), bytes);
+    }
+
+    #[test]
+    fn invalid_client_extensions_are_rejected_and_script_text_is_never_a_client_field() {
+        let invalid = json!({
+            "id":"fixture.invalid",
+            "name":"Invalid",
+            "description":"Bad accent",
+            "client":{"accent":"red","shortcuts":[],"panels":[]}
+        });
+        assert!(build_client_package(&invalid).is_err());
+        let source_text = "<script>steal()</script>";
+        let valid = json!({
+            "id":"fixture.text",
+            "name":"Text only",
+            "description":"Text content",
+            "client":{"panels":[{"title":"Literal text","body":source_text}]}
+        });
+        let package = inspect(&build_client_package(&valid).unwrap()).unwrap();
+        assert_eq!(package.info.client.unwrap().panels[0].body, source_text);
+        assert!(!package.info.python);
+    }
+
+    #[test]
+    fn client_extensions_require_separate_grant_and_revoke_immediately() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let mut config = Config::default();
+        config.policy.workspace_root = workspace;
+        config.storage.data_dir = temp.path().join("data");
+        let market = PluginMarket::default();
+        let run = |method: &str, params| market.dispatch(&config, method, params);
+        let install = market.preview_upload(&config, client_package()).unwrap();
+        let permissions = &install["package"]["permissions"];
+        assert!(permissions
+            .as_array()
+            .unwrap()
+            .contains(&json!({"id":"ui.mount","supported":true})));
+        run(
+            "plugin.market.apply",
+            json!({"token":install["token"],"grant_skills":false,"grant_client":false}),
+        )
+        .unwrap();
+        assert_eq!(
+            zf_kernel::extensions_rpc(&config, "plugin.clientExtensions", Value::Null).unwrap(),
+            json!([])
+        );
+
+        let review = run(
+            "plugin.market.review",
+            json!({"id":"fixture.client","action":"client"}),
+        )
+        .unwrap();
+        run(
+            "plugin.market.apply",
+            json!({"token":review["token"],"grant_skills":false,"grant_client":true}),
+        )
+        .unwrap();
+        let active =
+            zf_kernel::extensions_rpc(&config, "plugin.clientExtensions", Value::Null).unwrap();
+        assert_eq!(active[0]["client"]["shortcuts"][0]["label"], "Summarize");
+
+        let info = run("plugin.market.list", json!({})).unwrap()["installed"][0].clone();
+        run(
+            "plugin.market.revoke",
+            json!({"id":"fixture.client","digest":info["info"]["digest"],"permission":"ui.mount"}),
+        )
+        .unwrap();
+        assert_eq!(
+            zf_kernel::extensions_rpc(&config, "plugin.clientExtensions", Value::Null).unwrap(),
+            json!([])
+        );
+
+        zf_plugins::packages::set_safe_mode(&config.storage.data_dir, true).unwrap();
+        assert_eq!(
+            zf_kernel::extensions_rpc(&config, "plugin.clientExtensions", Value::Null).unwrap(),
+            json!([])
+        );
     }
 
     #[test]

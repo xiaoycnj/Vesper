@@ -16,6 +16,42 @@ pub const MAX_PACKAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INSTALLED: usize = 64;
 pub static PACKAGE_MUTATIONS: Mutex<()> = Mutex::new(());
+const SAFE_MODE_FILE: &str = "plugins.safe-mode";
+
+pub fn safe_mode(data: &Path) -> bool {
+    fs::symlink_metadata(data.join(SAFE_MODE_FILE))
+        .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+}
+
+pub fn set_safe_mode(data: &Path, enabled: bool) -> Result<()> {
+    fs::create_dir_all(data)?;
+    let path = data.join(SAFE_MODE_FILE);
+    if enabled {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                return Ok(())
+            }
+            Ok(_) => {
+                return Err(Error::PolicyDenied(
+                    "plugin safe-mode marker must not be a link".into(),
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut file = tempfile::NamedTempFile::new_in(data)?;
+        file.write_all(b"safe\n")?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|error| error.error)?;
+    } else {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PackageInfo {
@@ -26,6 +62,59 @@ pub struct PackageInfo {
     pub digest: String,
     pub capabilities: Vec<String>,
     pub python: bool,
+    #[serde(default)]
+    pub client: Option<ClientExtension>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClientExtension {
+    pub accent: Option<String>,
+    pub shortcuts: Vec<ClientShortcut>,
+    pub panels: Vec<ClientPanel>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientShortcut {
+    pub label: String,
+    pub prompt: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientPanel {
+    pub title: String,
+    pub body: String,
+}
+
+impl ClientExtension {
+    pub fn validate(&self) -> Result<()> {
+        if self.accent.as_ref().is_some_and(|color| {
+            color.len() != 7
+                || !color.starts_with('#')
+                || !color[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) || self.shortcuts.len() > 8
+            || self.panels.len() > 6
+            || self.shortcuts.iter().any(|item| {
+                item.label.trim().is_empty()
+                    || item.label.chars().count() > 48
+                    || item.prompt.trim().is_empty()
+                    || item.prompt.chars().count() > 1000
+            })
+            || self.panels.iter().any(|item| {
+                item.title.trim().is_empty()
+                    || item.title.chars().count() > 48
+                    || item.body.trim().is_empty()
+                    || item.body.chars().count() > 1200
+            })
+        {
+            return Err(Error::InvalidRequest(
+                "invalid declarative client extension".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -44,6 +133,8 @@ pub struct InstalledPackage {
     pub python_grants: PythonGrants,
     #[serde(default)]
     pub python_epoch: String,
+    #[serde(default)]
+    pub grant_client: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +348,35 @@ impl<'a> PackageStore<'a> {
         self.write_record(&record)
     }
 
+    pub fn set_client_grant(&self, id: &str, expected: &str, grant: bool) -> Result<()> {
+        let mut record = self
+            .get(id)?
+            .ok_or_else(|| Error::NotFound(format!("plugin {id}")))?;
+        if record.info.digest != expected || (grant && record.info.client.is_none()) {
+            return Err(Error::InvalidRequest(
+                "plugin permissions changed; review again".into(),
+            ));
+        }
+        record.grant_client = grant;
+        self.write_record(&record)
+    }
+
+    pub fn revoke_all_grants(&self, id: &str, expected: &str) -> Result<()> {
+        let mut record = self
+            .get(id)?
+            .ok_or_else(|| Error::NotFound(format!("plugin {id}")))?;
+        if record.info.digest != expected {
+            return Err(Error::InvalidRequest(
+                "plugin permissions changed; review again".into(),
+            ));
+        }
+        record.grant_skills = false;
+        record.grant_client = false;
+        record.python_grants = PythonGrants::default();
+        record.python_epoch = uuid::Uuid::new_v4().to_string();
+        self.write_record(&record)
+    }
+
     pub fn set_python_grants(
         &self,
         reviewed: &InstalledPackage,
@@ -302,6 +422,7 @@ impl<'a> PackageStore<'a> {
             let store = Self { data, scope };
             for mut record in store.list()? {
                 record.grant_skills = false;
+                record.grant_client = false;
                 record.python_grants = PythonGrants::default();
                 record.python_epoch = uuid::Uuid::new_v4().to_string();
                 store.write_record(&record)?;

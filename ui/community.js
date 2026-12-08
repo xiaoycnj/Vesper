@@ -126,6 +126,7 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
   let setupAccepted = false;
   let setupActivity = false;
   let warmedWorkspace = null;
+  let forceSetup = false;
   const signin = document.querySelector("#community-signin");
   const menu = document.querySelector("#community-account-menu");
   const trigger = document.querySelector("#profile-launch");
@@ -660,6 +661,7 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
           if (setupActivity) await rpc("activity.set", { enabled: true });
           setPref("privacyAcceptedVersion", PRIVACY_VERSION);
           setPref("onboarded", true);
+          if (forceSetup) await rpc("plugin.recovery.finishOobe");
           root.dataset.leaving = "";
           await Promise.allSettled(root.getAnimations().map(animation => animation.finished));
           root.hidden = true;
@@ -734,7 +736,9 @@ export function createCommunity({ rpc, openDialog, dialog, updateLocale, account
   }
 
   async function firstRun(onFinish) {
-    if (getPref("onboarded", false)) {
+    const recovery = await rpc("plugin.recovery.status").catch(() => null);
+    forceSetup = recovery?.oobe_required === true;
+    if (getPref("onboarded", false) && !forceSetup) {
       void rpc("community.status").then(setSession).catch(() => {});
       onFinish();
       return;

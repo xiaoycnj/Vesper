@@ -1,6 +1,7 @@
 mod host;
 mod manifest;
 pub mod packages;
+pub mod recovery;
 mod registry;
 
 pub use host::{PluginHost, PythonAdapter};
@@ -37,5 +38,18 @@ mod tests {
     fn plugin_ids_cannot_escape() {
         assert!(safe_plugin_id("tool.file-tools").is_ok());
         assert!(safe_plugin_id("../private").is_err());
+    }
+
+    #[test]
+    fn safe_mode_is_persistent_and_does_not_touch_user_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let conversation_db = directory.path().join("kernel.db");
+        std::fs::write(&conversation_db, b"session fixture").unwrap();
+        assert!(!packages::safe_mode(directory.path()));
+        packages::set_safe_mode(directory.path(), true).unwrap();
+        assert!(packages::safe_mode(directory.path()));
+        assert_eq!(std::fs::read(&conversation_db).unwrap(), b"session fixture");
+        packages::set_safe_mode(directory.path(), false).unwrap();
+        assert!(!packages::safe_mode(directory.path()));
     }
 }

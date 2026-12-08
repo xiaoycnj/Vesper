@@ -1025,6 +1025,23 @@ impl Kernel {
                     object.remove("new_string");
                     object.remove("_approval_source_hash");
                     object.remove("_approval_source_exists");
+                    if call.name == "plugin.create" {
+                        if let Some(skill) = object.get_mut("skill").and_then(Value::as_object_mut)
+                        {
+                            skill.remove("text");
+                        }
+                        if let Some((preview, bytes)) = object
+                            .get("python_source")
+                            .and_then(Value::as_str)
+                            .map(|python| {
+                                (python.chars().take(8192).collect::<String>(), python.len())
+                            })
+                        {
+                            object.insert("python_source_preview".into(), json!(preview));
+                            object.insert("python_source_bytes".into(), json!(bytes));
+                            object.remove("python_source");
+                        }
+                    }
                     if let Some(preview) = preview {
                         object.insert("preview".into(), preview);
                     }
@@ -1202,6 +1219,14 @@ fn redact_arguments(value: &Value) -> Value {
 fn presentation_result(name: &str, value: &Value) -> Value {
     if name == crate::chat_images::GENERATE {
         value.clone()
+    } else if name == "plugin.create" && value["kind"] == "plugin-draft" {
+        json!({
+            "kind":"plugin-draft",
+            "path":value["path"],
+            "permissions":value["permissions"],
+            "has_client":value["has_client"],
+            "has_skill":value["has_skill"],
+        })
     } else if name == "process.exec" {
         json!({
             "kind": "terminal",
